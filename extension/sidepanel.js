@@ -193,14 +193,18 @@ async function executeInTab(tabId, details, { applicationOnly = false } = {}) {
 // Save Sample and post-mortem debugging on real ATS pages.
 async function injectPageScripts(tabId, { applicationOnly = false } = {}) {
   const target = await scriptTarget(tabId, { applicationOnly });
+  // console-capture → field-detector → autofill-widgets (shared async typeahead / Workday ready)
+  const pageFiles = ["console-capture.js", "field-detector.js", "autofill-widgets.js"];
   try {
-    await chrome.scripting.executeScript({ target, files: ["console-capture.js"] });
-    await chrome.scripting.executeScript({ target, files: ["field-detector.js"] });
+    for (const file of pageFiles) {
+      await chrome.scripting.executeScript({ target, files: [file] });
+    }
   } catch (err) {
     if (applicationOnly && target.frameIds) {
       const fallback = { tabId, allFrames: true };
-      await chrome.scripting.executeScript({ target: fallback, files: ["console-capture.js"] });
-      await chrome.scripting.executeScript({ target: fallback, files: ["field-detector.js"] });
+      for (const file of pageFiles) {
+        await chrome.scripting.executeScript({ target: fallback, files: [file] });
+      }
       return;
     }
     throw err;
@@ -4467,6 +4471,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
   console.info(
     `[Auto Fill][profile] country=${JSON.stringify((profile && profile.contact && profile.contact.country) || null)} city=${JSON.stringify((profile && profile.contact && profile.contact.city) || null)} phone=${JSON.stringify((profile && profile.contact && profile.contact.phone) || null)}`
   );
+  if (window.__afWidgets && typeof window.__afWidgets.waitForWorkdayReady === "function") {
+    await window.__afWidgets.waitForWorkdayReady(8000);
+  }
 
   // Label resolution, visibility checks, honeypot/combobox detection, and group/native/shadow
   // field collection (cleanedText, normalizeLabel, resolveOwnLabel, labelForElement, isVisible,
@@ -7491,6 +7498,18 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       return Boolean(displayAtStart && !isGenericSelectPlaceholder(displayAtStart));
     }
     if (hearAboutField && element.setAttribute) element.setAttribute("data-af-hear-about-tried", "1");
+    // Shared async typeahead (Workday promptOption / hear-about LinkedIn): type → Enter → poll → pick
+    if (window.__afWidgets && typeof window.__afWidgets.fillAsyncTypeahead === "function") {
+      const asyncOk = await window.__afWidgets.fillAsyncTypeahead(element, desiredText, {
+        force: hearAboutField,
+      });
+      if (asyncOk === true) {
+        comboboxTrace(element, `async-typeahead committed -> "${desiredText}"`, {
+          displayAfter: reactSelectDisplayValue(element),
+        });
+        return true;
+      }
+    }
     comboboxTrace(element, `open/fill attempt -> "${desiredText}"`, { displayBefore: displayAtStart });
     // Wrong chip already selected (Pinpoint Country default Poland vs profile Romania): clear
     // first — otherwise type-to-filter never replaces the single-value.
@@ -13217,6 +13236,13 @@ async function fillGeneratedAnswersInPage(answers) {
       return Boolean(displayAtStart);
     }
     if (hearAboutField && element.setAttribute) element.setAttribute("data-af-hear-about-tried", "1");
+    // Shared async typeahead (Workday promptOption / hear-about LinkedIn): type → Enter → poll → pick
+    if (window.__afWidgets && typeof window.__afWidgets.fillAsyncTypeahead === "function") {
+      const asyncOk = await window.__afWidgets.fillAsyncTypeahead(element, desiredText, {
+        force: hearAboutField,
+      });
+      if (asyncOk === true) return true;
+    }
     if (element.closest && element.closest(".select-shell") && fillGreenhouseViaReactFiber(element, desiredText)) {
       await dismissOpenGreenhouseComboboxes(element);
       return true;
@@ -14035,6 +14061,10 @@ async function fillGeneratedAnswersInPage(answers) {
       );
     }
     return committed;
+  }
+
+  if (window.__afWidgets && typeof window.__afWidgets.waitForWorkdayReady === "function") {
+    await window.__afWidgets.waitForWorkdayReady(8000);
   }
 
   let count = 0;
