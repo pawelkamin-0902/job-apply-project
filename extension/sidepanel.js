@@ -526,23 +526,53 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
   const tab = await chrome.tabs.create({ url: "https://chatgpt.com/", active: false });
   notify(`tab ${tab.id} created (background — not stealing focus)`);
 
-  // Only leave ChatGPT if WE made it focused. Never yank the user back to the original
-  // "first" tab while they click other windows/browsers during generation.
+  // Tab the user was on right before WE briefly activated GPT (wake/Send). Restoring to
+  // previousTabId/myTabId would yank focus across parallel jobs (finish order 2→3→1→4).
+  let focusReturnTabId = null;
+  let focusReturnWindowId = null;
+
+  async function snapshotFocusReturn() {
+    focusReturnTabId = null;
+    focusReturnWindowId = null;
+    try {
+      const [cur] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (cur && cur.id != null && cur.id !== tab.id) {
+        focusReturnTabId = cur.id;
+        focusReturnWindowId = cur.windowId != null ? cur.windowId : null;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // Only leave ChatGPT if WE made it focused — return to wherever the user was looking,
+  // not necessarily this panel's job tab (parallel Generate JSON must not steal focus).
   async function leaveChatGptIfFocused() {
-    if (previousTabId == null) return;
+    const returnId = focusReturnTabId != null ? focusReturnTabId : previousTabId;
+    if (returnId == null) return;
     try {
       const gpt = await chrome.tabs.get(tab.id);
       if (!(gpt && gpt.active)) return;
-      await chrome.tabs.update(previousTabId, { active: true });
-      if (previousWindowId != null) {
+      await chrome.tabs.update(returnId, { active: true });
+      const winId = focusReturnWindowId != null ? focusReturnWindowId : previousWindowId;
+      if (winId != null) {
         try {
-          await chrome.windows.update(previousWindowId, { focused: true });
+          await chrome.windows.update(winId, { focused: true });
         } catch {
           /* ignore */
         }
       }
     } catch {
       /* tabs may be gone */
+    }
+  }
+
+  async function activateGptBriefly() {
+    await snapshotFocusReturn();
+    try {
+      await chrome.tabs.update(tab.id, { active: true });
+    } catch {
+      /* ignore */
     }
   }
 
@@ -626,11 +656,7 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
           if (!wokeOnce && blankStreak >= 4) {
             wokeOnce = true;
             notify("ChatGPT still blank in background — brief wake, then leave GPT if focused...");
-            try {
-              await chrome.tabs.update(tab.id, { active: true });
-            } catch {
-              /* ignore */
-            }
+            await activateGptBriefly();
             await new Promise((resolve) => setTimeout(resolve, 1500));
             await leaveChatGptIfFocused();
             blankStreak = 0;
@@ -684,12 +710,8 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
     let submitted = Boolean(sendResult.submitted);
     if (!submitted && sendResult.sendX != null && sendResult.sendY != null) {
       notify("phase1: trusted Send click...");
-      // CDP click needs the GPT tab briefly visible; leave GPT afterward only if still focused.
-      try {
-        await chrome.tabs.update(tab.id, { active: true });
-      } catch {
-        /* ignore */
-      }
+      // CDP click needs the GPT tab briefly visible; then return to wherever the user was.
+      await activateGptBriefly();
       const clicked = await trustedClickTab(tab.id, sendResult.sendX, sendResult.sendY);
       notify(`phase1: trusted Send click -> ${clicked ? "ok" : "failed"}`);
       await new Promise((resolve) => setTimeout(resolve, 450));
@@ -765,6 +787,22 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
         notify(`phase2: ${expectKind} captured (${text.length} chars, via=${pollResult.via})`);
         break;
       }
+      // Resume/answers: ChatGPT sometimes refuses in prose ("I can tailor… but I can't invent…")
+      // instead of JSON. Don't wait the full 180s — fail fast; finally still closes the GPT tab.
+      if (!wantCover && !pollResult.generating && pollResult.stableComplete && pollResult.text && pollIndex >= 6) {
+        const reply = String(pollResult.text || "");
+        const looksLikeJson =
+          /^\s*[{[]/.test(reply) ||
+          /```\s*json/i.test(reply) ||
+          /"(?:basics|experience|education|answers|work|skills)"\s*:/i.test(reply);
+        if (!pollResult.isRealResume && !pollResult.isRealAnswers && !looksLikeJson) {
+          notify(`phase2: non-JSON reply settled (${reply.length} chars) — closing GPT tab`);
+          await deleteConversationBestEffort("phase3 (non-json reply)");
+          throw new Error(
+            `ChatGPT replied with text instead of ${expectKind} JSON (e.g. a refusal). GPT tab closed. First words: ${reply.slice(0, 180)}`
+          );
+        }
+      }
     }
     if (!text) {
       await deleteConversationBestEffort("phase3 (on failure)");
@@ -777,16 +815,11 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
 
     return text;
   } finally {
-    // Always close the automation tab (resume / answers / cover), even if delete timed out
-    // or the user is focused on ChatGPT. Then restore the originating job tab when GPT was
-    // active so the filled resume/cover panel is visible again.
-    let gptWasActive = false;
-    try {
-      const gpt = await chrome.tabs.get(tab.id);
-      gptWasActive = Boolean(gpt && gpt.active);
-    } catch {
-      /* ignore */
-    }
+    // Always close the automation tab (resume / answers / cover), even if delete timed out,
+    // the reply wasn't JSON, or the user is focused on ChatGPT.
+    // Do NOT chrome.tabs.update() back to the owning job tab: with 4 parallel Generate JSON
+    // runs finishing as 2→3→1→4 that would yank focus across those job tabs. JSON still
+    // lands in each job's own panel via publishPanelFieldUpdate(myTabId, ...).
     try {
       await chrome.tabs.remove(tab.id);
       notify(`closed ChatGPT tab ${tab.id}`);
@@ -796,22 +829,6 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
         notify(`closed ChatGPT tab ${tab.id} (retry)`);
       } catch {
         /* Tab may already be closed */
-      }
-    }
-    const restoreId = previousTabId != null ? previousTabId : myTabId;
-    if (gptWasActive && restoreId != null) {
-      try {
-        await chrome.tabs.update(restoreId, { active: true });
-        if (previousWindowId != null) {
-          try {
-            await chrome.windows.update(previousWindowId, { focused: true });
-          } catch {
-            /* ignore */
-          }
-        }
-        notify(`left ChatGPT → restored job tab ${restoreId}`);
-      } catch {
-        /* Job tab may already be gone */
       }
     }
   }
