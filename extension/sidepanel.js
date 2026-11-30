@@ -4572,6 +4572,8 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
   let bambooCountryPrefilled = Boolean(options && options.bambooCountryPrefilled);
   const bambooPrefillSummary =
     options && options.bambooPrefillSummary != null ? String(options.bambooPrefillSummary) : "";
+  const coverLetterText =
+    options && options.coverLetterText != null ? String(options.coverLetterText).trim() : "";
   const autofillNoticeWeeks =
     options && Number(options.noticeWeeks) === 2 ? 2 : 1;
   const autofillSnapMonday = !(options && options.availabilitySnapMonday === false);
@@ -5403,8 +5405,10 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           value = null;
         }
         if (value) return { isStructuredCategory: true, value };
-        if (key === "github") {
-          /* no handle — leave for GPT / unmatched */
+        if (key === "github" || key === "cover_letter") {
+          // No GitHub handle / no cover-letter text on the profile — leave for side-panel
+          // cover letter field or GPT. Marking empty cover_letter structured blocked
+          // canGenerate (apply-workable-com-20261130T164815Z: detected, never filled).
         } else if (key !== "phone") {
           // Known personal-info category with empty profile: still mark structured so we
           // don't burn GPT on "City" when the profile simply has no city yet.
@@ -10632,6 +10636,25 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         continue;
       }
     }
+    // Workable/etc. required Cover letter textarea: fill from the side-panel Cover letter box
+    // when present. Previously canonicalKey cover_letter marked the field structured+empty so
+    // it was detected but never filled and never GPT-batched (apply-workable-com-20261130T164815Z).
+    const isCoverLetterField =
+      /\bcover(ing)?\s*letter\b/i.test(label) ||
+      /\bcover(ing)?\s*letter\b/i.test(ownLabel) ||
+      (typeof detectCategory === "function" &&
+        (detectCategory(label) === "cover_letter" || detectCategory(ownLabel) === "cover_letter")) ||
+      (element.getAttribute && /cover[_-]?letter/i.test(element.getAttribute("name") || element.id || ""));
+    if (!onlyPhoneCountry && isCoverLetterField && coverLetterText) {
+      if (await fillSingle(element, coverLetterText)) {
+        filled.push({
+          label,
+          value: coverLetterText.length > 120 ? `${coverLetterText.slice(0, 117)}...` : coverLetterText,
+          source: "cover-letter",
+        });
+        continue;
+      }
+    }
     let structured = matchStructuredField(ownLabel, element);
     if (structured.value == null && label !== ownLabel) structured = matchStructuredField(label, element);
     let structuredValue = structured.value;
@@ -11607,7 +11630,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     const isFreeText =
       tag === "textarea" ||
       (tag === "input" && /^(text|email|tel|url|search|number|range)?$/i.test(element.type || ""));
-    const isCoverLetter = /\bcover(ing)?\s*letter\b/i.test(label) || /\bcover(ing)?\s*letter\b/i.test(ownLabel);
+    const isCoverLetter =
+      /\bcover(ing)?\s*letter\b/i.test(label) ||
+      /\bcover(ing)?\s*letter\b/i.test(ownLabel) ||
+      (typeof detectCategory === "function" &&
+        (detectCategory(label) === "cover_letter" || detectCategory(ownLabel) === "cover_letter"));
     const fieldRequired = isRequiredField(element, host) || isCoverLetter;
     const screenCat = detectCategory(label) || detectCategory(ownLabel);
     // Optional "reasonable adjustments" still has a safe default (No) — leaving it blank on
@@ -11636,12 +11663,15 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     const gptBatchEligible =
       isFreeText &&
       !isConsentField(label) &&
-      !structured.isStructuredCategory &&
+      (!structured.isStructuredCategory || isCoverLetter) &&
       !looksLikeComboboxPick(element) &&
       fieldRequired;
     // Salary/notice are consequential (don't invent via accidental QA reuse) but MUST be
     // GPT-answered per form so currency/period/days match the field — exception to the block.
-    const canGenerate = gptBatchEligible && (!isConsequential(label) || isFormSpecificCompField(label));
+    // Cover letter is free-text prose; eligible for GPT when the side-panel letter is empty.
+    const canGenerate =
+      (gptBatchEligible && (!isConsequential(label) || isFormSpecificCompField(label))) ||
+      (isCoverLetter && fieldRequired && isFreeText && !coverLetterText);
     // Stamped for every unmatched field (including selects above) — the side panel tries an
     // AI-based QA-bank match first, then free-text generation / select option-picking.
     const idx = stampIdx(element, label);
@@ -16710,6 +16740,7 @@ el("autofillBtn").addEventListener("click", async () => {
         await new Promise((r) => setTimeout(r, 800));
       }
     }
+    const coverLetterText = (el("coverLetter") && el("coverLetter").value.trim()) || "";
     const injections = await executeInTab(
       tab.id,
       {
@@ -16721,6 +16752,7 @@ el("autofillBtn").addEventListener("click", async () => {
             autofillTabId: tab.id,
             bambooCountryPrefilled,
             bambooPrefillSummary,
+            coverLetterText,
             noticeWeeks: settings && settings.notice_weeks != null ? settings.notice_weeks : 1,
             availabilitySnapMonday:
               settings && settings.availability_snap_monday != null ? settings.availability_snap_monday : true,
