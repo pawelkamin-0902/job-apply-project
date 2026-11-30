@@ -17155,10 +17155,152 @@ el("autofillBtn").addEventListener("click", async () => {
       });
     }
 
-    // No second "remaining fields" Auto Fill / GPT pass. That path re-ran full detect+fill and
-    // opened another ChatGPT tab after the first batch (deloitte-zohorecruit-eu-20261130T181334Z;
-    // also reopened City on SmartRecruiters). One detect → one GPT answers tab → fill is enough.
-    const remainingGenerated = 0;
+    // Optional second pass: only after the first GPT/select batch wrote something, and only
+    // open a second ChatGPT tab if leftovers still need answers. Never when everything from
+    // the first batch is already filled (no "confirm" GPT / no City double-open).
+    let remainingGenerated = 0;
+    const filledAfterFirstGpt = new Set(finalFills.map((f) => `${f.frameId}:${f.idx}`));
+    const stillNeedsGptAfterFirst = allUnmatched.some(
+      (u) =>
+        (u.canGenerate || u.gptBatchEligible) &&
+        u.idx !== undefined &&
+        !filledAfterFirstGpt.has(`${u.frameId}:${u.idx}`)
+    );
+    if (
+      (settings.answer_provider === "gpt-auto" || settings.answer_provider === "gpt-auto-headless") &&
+      finalFills.length > 0 &&
+      stillNeedsGptAfterFirst
+    ) {
+      try {
+        resultEl.textContent = "Checking for remaining unanswered fields...";
+        await injectPageScripts(tab.id, { applicationOnly: true });
+        await new Promise((r) => setTimeout(r, 400));
+        const remainingInjections = await executeInTab(
+          tab.id,
+          {
+            func: runAutofillInPage,
+            args: [
+              profile,
+              qaBank,
+              {
+                autofillTabId: tab.id,
+                coverLetterText,
+                noticeWeeks: settings && settings.notice_weeks != null ? settings.notice_weeks : 1,
+                availabilitySnapMonday:
+                  settings && settings.availability_snap_monday != null ? settings.availability_snap_monday : true,
+              },
+            ],
+          },
+          { applicationOnly: true }
+        );
+        const remainingValid = (remainingInjections || []).filter((i) => i.result);
+        filledCount += remainingValid.reduce((sum, i) => sum + (i.result.filled || []).length, 0);
+        const remainingUnmatched = remainingValid.flatMap((i) =>
+          (i.result.unmatched || []).map((u) => ({ ...u, frameId: i.frameId }))
+        );
+        const remainingIdx = remainingUnmatched.filter((u) => u.idx !== undefined);
+        let remGen = remainingIdx.filter((u) => u.canGenerate || u.gptBatchEligible);
+        let remSelect = remainingIdx
+          .filter((u) => Array.isArray(u.options))
+          .map((u) => ({ ...u, options: realSelectOptions(u.options) }))
+          .filter((u) => u.options.length > 1);
+        {
+          const selectKeys = new Set(remSelect.map((u) => `${u.frameId}:${u.idx}`));
+          remGen = remGen.filter((u) => !selectKeys.has(`${u.frameId}:${u.idx}`));
+        }
+        const alreadyLabels = new Set(finalFills.map((f) => `${f.frameId}:${(f.label || "").toLowerCase()}`));
+        remGen = remGen.filter((u) => !alreadyLabels.has(`${u.frameId}:${(u.label || "").toLowerCase()}`));
+        remSelect = remSelect.filter((u) => !alreadyLabels.has(`${u.frameId}:${(u.label || "").toLowerCase()}`));
+        const remCandidates = [
+          ...remGen.map((c) => ({ ...c, kind: "text" })),
+          ...remSelect.map((c) => ({
+            ...c,
+            kind: "select",
+            multi: Boolean(c.multi) && !isHearAboutQuestion(c.label),
+          })),
+        ];
+        // Second GPT only when leftovers still need answers — not when remCandidates is empty.
+        if (remCandidates.length) {
+          resultEl.textContent = `Answering ${remCandidates.length} remaining question(s) via GPT...`;
+          const isHeadless = settings.answer_provider === "gpt-auto-headless";
+          const jobDescription = el("jobDescription").value.trim();
+          const company = el("company").value.trim();
+          const promptData = await apiFetch("/prompt-preview-answers", {
+            method: "POST",
+            body: JSON.stringify({
+              questions: remCandidates.map((c) => c.label),
+              job_description: jobDescription,
+              company,
+              options_per_question: remCandidates.map((c) => (c.kind === "select" ? c.options : null)),
+              multi_per_question: remCandidates.map((c) => (c.kind === "select" ? Boolean(c.multi) : false)),
+              resume: tailoredResume,
+              resume_text: uploadedResumeText,
+            }),
+          });
+          const { delete_gpt_conversations: deleteConversation = true } = await apiFetch("/settings");
+          const combined = `${promptData.system_prompt}\n\n${promptData.user_message}`;
+          const remBaseStatus = resultEl.textContent;
+          const rawResponse = isHeadless
+            ? await runChatGptPromptHeadless(combined, deleteConversation)
+            : await runChatGptPrompt(combined, deleteConversation, (step) => {
+                resultEl.textContent = `${remBaseStatus}\n[${new Date().toLocaleTimeString()}] ${step}`;
+              }, "answers");
+          let parsed;
+          try {
+            const cleaned = sanitizeJsonControlChars(stripJsonFences(rawResponse));
+            try {
+              parsed = JSON.parse(cleaned);
+            } catch (firstErr) {
+              const extracted = extractFirstJsonValue(cleaned);
+              if (extracted === cleaned) throw firstErr;
+              parsed = JSON.parse(extracted);
+            }
+          } catch (err) {
+            throw new Error(`Remaining-fields GPT reply wasn't valid JSON (${err.message})`);
+          }
+          const answers = Array.isArray(parsed && parsed.answers) ? parsed.answers : [];
+          const byQuestionNumber = new Map();
+          answers.forEach((ans, i) => {
+            const n = Number(ans && ans.question_number);
+            const key = Number.isInteger(n) && n >= 1 && n <= remCandidates.length ? n : i + 1;
+            if (!byQuestionNumber.has(key)) byQuestionNumber.set(key, ans);
+          });
+          const remFills = [];
+          remCandidates.forEach((item, i) => {
+            const ans = byQuestionNumber.get(i + 1);
+            if (!ans || ans.answerable === false || !ans.answer) return;
+            let value = stripFormAnswerMarkdown(String(ans.answer));
+            if (item.kind === "select") {
+              const picked = coerceSelectAnswersForField(item.label, value, item.options, Boolean(item.multi));
+              if (!picked.length) return;
+              value = picked.join(", ");
+            }
+            remFills.push({ frameId: item.frameId, idx: item.idx, value, kind: "generated", label: item.label });
+          });
+          if (remFills.length) {
+            await injectPageScripts(tab.id, { applicationOnly: true });
+            const remByFrame = new Map();
+            for (const f of remFills) {
+              if (!remByFrame.has(f.frameId)) remByFrame.set(f.frameId, []);
+              remByFrame.get(f.frameId).push({ idx: f.idx, value: f.value, label: f.label || "" });
+            }
+            for (const [frameId, answersList] of remByFrame) {
+              const fillResults = await chrome.scripting.executeScript({
+                target: { tabId: tab.id, frameIds: [frameId] },
+                func: fillGeneratedAnswersInPage,
+                args: [answersList],
+              });
+              filledCount += fillResults.reduce((sum, r) => sum + (r.result ? r.result.count : 0), 0);
+            }
+            remainingGenerated = remFills.length;
+            generatedCount += remFills.length;
+            for (const f of remFills) finalFills.push(f);
+          }
+        }
+      } catch (err) {
+        generationErrors.push(`Remaining fields: ${err && err.message ? err.message : err}`);
+      }
+    }
 
     // Final defensive re-check (see checkPhoneCountryPickerInPage's own comment for the full
     // trace) - Greenhouse's own app has been confirmed, live, to independently reset its phone
