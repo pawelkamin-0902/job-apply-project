@@ -7190,6 +7190,17 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     if (cur.includes(target) || target.includes(cur)) return true;
     const countryHint = ((profile && profile.contact && profile.contact.country) || "").toLowerCase().trim();
     if (countryHint && cur.includes(target) && cur.includes(countryHint)) return true;
+    // Location autocomplete often commits a richer place string than the query
+    // ("Warsaw, Poland" → "Warsaw, Mazovia, Poland"). Treat city(+country) match as done so a
+    // second Auto Fill pass doesn't reopen the City dropdown (SmartRecruiters 20261130T174056Z).
+    const cityOnly = target.split(",")[0].trim();
+    if (
+      cityOnly &&
+      cityOnly.length >= 2 &&
+      (cur === cityOnly || cur.startsWith(cityOnly + ",") || cur.startsWith(cityOnly + " "))
+    ) {
+      if (!countryHint || cur.includes(countryHint)) return true;
+    }
     return false;
   }
 
@@ -12818,7 +12829,17 @@ async function fillGeneratedAnswersInPage(answers) {
     ) {
       return true;
     }
-    return cur.includes(target) || target.includes(cur);
+    if (cur.includes(target) || target.includes(cur)) return true;
+    // Location autocomplete: "Warsaw, Poland" → display "Warsaw, Mazovia, Poland"
+    const cityOnly = target.split(",")[0].trim();
+    if (
+      cityOnly &&
+      cityOnly.length >= 2 &&
+      (cur === cityOnly || cur.startsWith(cityOnly + ",") || cur.startsWith(cityOnly + " "))
+    ) {
+      return true;
+    }
+    return false;
   }
 
   function greenhouseReactFiberKey(el) {
@@ -17136,9 +17157,14 @@ el("autofillBtn").addEventListener("click", async () => {
 
     // Bee Bid–style remaining-fields pass: after GPT fills (and SPA may have revealed new
     // questions), re-detect once, profile-fill again, then one extra GPT batch for leftovers.
-    // Keeps our approach (GPT answers) — only adds another detect→answer→fill cycle.
+    // Only when this run actually wrote GPT/matched answers — otherwise a full second
+    // runAutofillInPage always reopened City/location etc. for no reason
+    // (jobs-smartrecruiters-com-20261130T174056Z: profile-only form, two full passes ~0.5s apart).
     let remainingGenerated = 0;
-    if (settings.answer_provider === "gpt-auto" || settings.answer_provider === "gpt-auto-headless") {
+    if (
+      (settings.answer_provider === "gpt-auto" || settings.answer_provider === "gpt-auto-headless") &&
+      finalFills.length > 0
+    ) {
       try {
         resultEl.textContent = "Checking for remaining fields...";
         await injectPageScripts(tab.id, { applicationOnly: true });
@@ -17152,6 +17178,7 @@ el("autofillBtn").addEventListener("click", async () => {
               qaBank,
               {
                 autofillTabId: tab.id,
+                coverLetterText,
                 noticeWeeks: settings && settings.notice_weeks != null ? settings.notice_weeks : 1,
                 availabilitySnapMonday:
                   settings && settings.availability_snap_monday != null ? settings.availability_snap_monday : true,
