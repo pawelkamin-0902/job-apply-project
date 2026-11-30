@@ -3861,6 +3861,20 @@ function pollChatGptResponseInPage() {
         ).length;
         if (!(realName && realSummary && realJobs >= 1)) return true;
       }
+      // Any skills category with [] (Languages/Backend/Cloud/…) = incomplete — keep polling /
+      // do not treat as a finished resume reply.
+      const skills = obj.skills;
+      if (!skills || typeof skills !== "object" || Array.isArray(skills)) return true;
+      const cats = Object.values(skills);
+      if (!cats.length) return true;
+      let skillCount = 0;
+      for (const items of cats) {
+        if (!Array.isArray(items)) return true;
+        const filled = items.filter((s) => typeof s === "string" && s.trim().length > 0);
+        if (!filled.length) return true;
+        skillCount += filled.length;
+      }
+      if (skillCount < 3) return true;
     } catch {
       return true;
     }
@@ -16225,16 +16239,18 @@ function resumeHasRealExperienceBullets(resume) {
 }
 
 function resumeHasRealSkills(resume) {
-  // skills is usually { "Languages": ["Python", ...], ... }. Empty category lists []
-  // still render bare "Languages:" headers in the PDF — treat that as incomplete.
+  // skills is usually { "Languages": ["Python", ...], ... }. Any empty category list []
+  // (Languages/Backend/Cloud/…) means GPT left a JD skeleton unfilled — treat as not generated.
   const skills = resume && resume.skills;
   if (!skills || typeof skills !== "object" || Array.isArray(skills)) return false;
+  const categories = Object.values(skills);
+  if (!categories.length) return false;
   let skillCount = 0;
-  for (const items of Object.values(skills)) {
-    if (!Array.isArray(items)) continue;
-    for (const s of items) {
-      if (typeof s === "string" && s.trim().length > 0) skillCount += 1;
-    }
+  for (const items of categories) {
+    if (!Array.isArray(items)) return false;
+    const filled = items.filter((s) => typeof s === "string" && s.trim().length > 0);
+    if (!filled.length) return false; // e.g. "Backend": []
+    skillCount += filled.length;
   }
   return skillCount >= 3;
 }
@@ -16261,7 +16277,7 @@ function validateResumeShape(resume) {
     return ["experience bullets (got empty [] — regenerate; reply was incomplete)"];
   }
   if (!resumeHasRealSkills(resume)) {
-    return ["skills (got empty [] categories — regenerate; reply was incomplete)"];
+    return ["skills (any empty [] category like Languages/Backend — regenerate; not a finished reply)"];
   }
   return [];
 }
