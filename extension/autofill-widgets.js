@@ -180,11 +180,11 @@
     const label = fieldLabelNear(element);
     const hearAbout = isHearAboutLabel(label);
     const workdayPrompt = looksLikeWorkdayPrompt(element) || (isWorkdayHost() && hearAbout);
-    const wantAsync =
-      workdayPrompt ||
-      hearAbout ||
-      Boolean(options.force) ||
-      (element.getAttribute && element.getAttribute("aria-autocomplete") === "list");
+    // Do NOT treat every aria-autocomplete=list as async typeahead — SmartRecruiters City
+    // (and similar location widgets) match that attribute and burned ~17s per pass with no
+    // promptOption match (jobs-smartrecruiters-com-20261130T162618Z). Only force Enter/poll
+    // for Workday prompts, hear-about, or explicit opts.force.
+    const wantAsync = workdayPrompt || hearAbout || Boolean(options.force);
 
     if (!element || !desiredText || !wantAsync) return null;
 

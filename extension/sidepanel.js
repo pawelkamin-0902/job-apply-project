@@ -4921,45 +4921,164 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
   }
 
   async function checkSmartRecruitersConsentBox() {
-    const hosts = [
+    // Live capture jobs-smartrecruiters-com-20261130T162618Z: oc-checkbox[data-test=consent-box]
+    // wraps <spl-checkbox id=noPolicy value="false" class=ng-invalid>. Older code clicked the
+    // oc host / set the shadow input .checked and treated that as success — Angular never got
+    // value="true", Submit still showed the required consent error, and Auto Fill falsely
+    // reported consent filled. Commit = spl value="true" AND ng-invalid cleared.
+    const nodes = [
       ...((typeof querySelectorAllDeep === "function" &&
-        querySelectorAllDeep('spl-checkbox[data-test="consent-box"], [data-test="consent-box"]')) ||
+        querySelectorAllDeep(
+          '[data-test="consent-box"], oc-checkbox[data-test="consent-box"], spl-checkbox#noPolicy, #noPolicy'
+        )) ||
         []),
-      ...document.querySelectorAll('spl-checkbox[data-test="consent-box"], [data-test="consent-box"]'),
+      ...document.querySelectorAll(
+        '[data-test="consent-box"], oc-checkbox[data-test="consent-box"], spl-checkbox#noPolicy, input#noPolicy'
+      ),
     ];
-    const host = hosts.find(Boolean);
-    if (!host) return false;
+    let ocHost = null;
+    let spl = null;
+    for (const n of nodes) {
+      if (!n) continue;
+      if (!ocHost && n.matches && n.matches('[data-test="consent-box"], oc-checkbox')) ocHost = n;
+      if (!spl && n.tagName === "SPL-CHECKBOX") spl = n;
+      if (!spl && n.closest) {
+        const s = n.closest("spl-checkbox");
+        if (s) spl = s;
+      }
+    }
+    if (!spl && ocHost && ocHost.querySelector) spl = ocHost.querySelector("spl-checkbox");
+    if (!spl && !ocHost) return false;
+    if (!spl) spl = ocHost;
+
+    const labelNode =
+      (ocHost &&
+        ocHost.querySelector &&
+        ocHost.querySelector('[data-test="consent-text"], [data-test="checkbox-label"]')) ||
+      ocHost ||
+      spl;
     const labelText =
-      (host.textContent || "").replace(/\s+/g, " ").trim() ||
-      "You declare that you have read and agree to the privacy notice";
-    const already =
-      (host.getAttribute && host.getAttribute("value") === "true") ||
-      Boolean(
-        host.shadowRoot &&
-          host.shadowRoot.querySelector("input[type='checkbox']") &&
-          host.shadowRoot.querySelector("input[type='checkbox']").checked
-      );
-    if (already) return true;
-    simulateClick(host);
-    try {
-      host.click();
-    } catch {
-      /* ignore */
+      ((labelNode && labelNode.textContent) || "").replace(/\s+/g, " ").trim() || "privacy notice consent";
+
+    function shadowInput(root) {
+      if (!root) return null;
+      if (root.shadowRoot) {
+        const inn = root.shadowRoot.querySelector('input[type="checkbox"]');
+        if (inn) return inn;
+      }
+      if (root.querySelector) {
+        const inn = root.querySelector('input[type="checkbox"]');
+        if (inn) return inn;
+      }
+      return null;
     }
-    const input =
-      (host.shadowRoot && host.shadowRoot.querySelector("input[type='checkbox']")) ||
-      host.querySelector("input[type='checkbox']");
-    if (input && !input.checked && typeof nativeSetChecked === "function") {
-      nativeSetChecked(input, true);
+
+    function consentCommitted() {
+      const input = shadowInput(spl) || shadowInput(ocHost);
+      const valueTrue =
+        (spl && spl.getAttribute && spl.getAttribute("value") === "true") ||
+        (ocHost && ocHost.getAttribute && ocHost.getAttribute("value") === "true");
+      const invalid =
+        (spl && spl.classList && spl.classList.contains("ng-invalid")) ||
+        (ocHost && ocHost.classList && ocHost.classList.contains("ng-invalid")) ||
+        (spl && spl.closest && spl.closest(".ng-invalid"));
+      // Native .checked alone is NOT enough (20261130T162618Z false positive).
+      return Boolean(valueTrue && !invalid && input && input.checked);
     }
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    const ok =
-      (host.getAttribute && host.getAttribute("value") === "true") ||
-      (input && input.checked) ||
-      !(host.classList && host.classList.contains("ng-invalid"));
-    if (ok) {
-      console.info(`[Auto Fill] consent SR privacy checkbox -> yes ("${labelText.slice(0, 60)}")`);
+
+    if (consentCommitted()) return true;
+
+    async function clickSeq(el) {
+      if (!el) return;
+      try {
+        el.scrollIntoView({ block: "center", inline: "nearest" });
+      } catch {
+        /* ignore */
+      }
+      simulateClick(el);
+      try {
+        el.click();
+      } catch {
+        /* ignore */
+      }
     }
+
+    for (let attempt = 0; attempt < 4 && !consentCommitted(); attempt++) {
+      const input = shadowInput(spl) || shadowInput(ocHost);
+      const wrapper =
+        (spl && spl.shadowRoot && spl.shadowRoot.querySelector(".c-spl-checkbox-wrapper, .c-spl-checkbox")) ||
+        null;
+      const shadowLabel =
+        (spl && spl.shadowRoot && spl.shadowRoot.querySelector("label[for], label")) || null;
+      const lightLabel =
+        (ocHost && ocHost.querySelector && ocHost.querySelector('[data-test="consent-text"], [data-test="checkbox-label"]')) ||
+        null;
+
+      await clickSeq(lightLabel);
+      await clickSeq(shadowLabel);
+      await clickSeq(wrapper);
+      await clickSeq(input);
+      await clickSeq(spl);
+      await clickSeq(ocHost);
+
+      if (input && typeof nativeSetChecked === "function") {
+        nativeSetChecked(input, true);
+      }
+      if (spl) {
+        try {
+          spl.setAttribute("value", "true");
+        } catch {
+          /* ignore */
+        }
+        try {
+          spl.value = true;
+        } catch {
+          /* ignore */
+        }
+        try {
+          spl.dispatchEvent(new Event("input", { bubbles: true }));
+          spl.dispatchEvent(new Event("change", { bubbles: true }));
+        } catch {
+          /* ignore */
+        }
+      }
+      if (ocHost && ocHost !== spl) {
+        try {
+          ocHost.dispatchEvent(new Event("input", { bubbles: true }));
+          ocHost.dispatchEvent(new Event("change", { bubbles: true }));
+        } catch {
+          /* ignore */
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 180 + attempt * 80));
+    }
+
+    // Last resort: CDP trusted click (same path Bamboo Fabric needs). Synthetic clicks often
+    // flip the shadow input without Angular's formControl updating value/ng-invalid.
+    if (!consentCommitted() && typeof trustedClick === "function") {
+      const trustTarget =
+        (spl &&
+          spl.shadowRoot &&
+          spl.shadowRoot.querySelector(".c-spl-checkbox-wrapper, input.c-spl-checkbox__input, input[type='checkbox']")) ||
+        (ocHost &&
+          ocHost.querySelector &&
+          ocHost.querySelector('[data-test="consent-text"], [data-test="checkbox-label"]')) ||
+        spl ||
+        ocHost;
+      console.info("[Auto Fill] consent SR trying trustedClick on privacy checkbox");
+      await trustedClick(trustTarget);
+      await new Promise((resolve) => setTimeout(resolve, 280));
+    }
+
+    const ok = consentCommitted();
+    console.info(
+      `[Auto Fill] consent SR privacy checkbox -> ${ok ? "yes" : "FAILED"} ("${labelText.slice(0, 60)}") value=${
+        (spl && spl.getAttribute && spl.getAttribute("value")) || "?"
+      } invalid=${Boolean(
+        (spl && spl.classList && spl.classList.contains("ng-invalid")) ||
+          (ocHost && ocHost.classList && ocHost.classList.contains("ng-invalid"))
+      )}`
+    );
     return ok;
   }
 
@@ -11742,6 +11861,14 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       continue;
     }
     if (shouldAutoCheckLoneCheckbox(element, label)) {
+      // SmartRecruiters privacy consent: defer to checkSmartRecruitersConsentBox — a lone
+      // nativeSetChecked / host click false-positives while Angular keeps value="false"
+      // (jobs-smartrecruiters-com-20261130T162618Z).
+      const srConsent =
+        (element.closest &&
+          element.closest('[data-test="consent-box"], oc-checkbox[data-test="consent-box"], spl-checkbox#noPolicy')) ||
+        (element.id === "noPolicy");
+      if (srConsent) continue;
       // Phenom (and similar) bind via a wrapping <label> + custom `ischecked` attribute, not
       // a plain `.checked` write. Click the label first (same as grouped options); then
       // nativeSetChecked is a no-op if the box is already on.
@@ -11795,12 +11922,23 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
   // SmartRecruiters privacy notice: required <spl-checkbox data-test="consent-box"> may be
   // missed by loneCheckbox label resolution — force-check after the main pass
   // (jobs-smartrecruiters-com-20260813T184723Z IFS).
-  if (!onlyPhoneCountry && (await checkSmartRecruitersConsentBox())) {
-    if (!filled.some((f) => /privacy|consent/i.test(f.label || ""))) {
-      filled.push({
+  if (!onlyPhoneCountry) {
+    const srConsentOk = await checkSmartRecruitersConsentBox();
+    if (srConsentOk) {
+      if (!filled.some((f) => /privacy|consent/i.test(f.label || ""))) {
+        filled.push({
+          label: "You declare that you have read and agree to the privacy notice",
+          value: "yes",
+          source: "consent",
+        });
+      }
+    } else if (
+      document.querySelector('[data-test="consent-box"], oc-checkbox[data-test="consent-box"], spl-checkbox#noPolicy')
+    ) {
+      unmatched.push({
         label: "You declare that you have read and agree to the privacy notice",
-        value: "yes",
-        source: "consent",
+        type: "checkbox",
+        canGenerate: false,
       });
     }
   }
