@@ -3837,30 +3837,11 @@ function pollChatGptResponseInPage() {
       const first = obj.experience[0];
       if (!first || first.title === "string" || first.company === "string") return true;
       if (typeof obj.summary === "string" && (/^string\s*:/i.test(obj.summary) || obj.summary.length < 40)) return true;
-      // Prefer resumes with real bullets, but do NOT reject a filled reply that only has empty
-      // bullets[] (confirmed live chatgpt-com-20261110T112915Z: GPT returned Antoni Kowalski +
-      // real companies/summary but every experience.bullets was []). The old rule treated that
-      // as the profile schema dump and never accepted the reply → poll spun ~180s → tab looked
-      // "stuck open". Schema/profile dumps are already caught above via name/contact_line/
-      // title/company === "string".
-      const hasBullet = obj.experience.some(
+      // Any company with bullets: [] = incomplete (same as empty skills categories).
+      const allJobsHaveBullets = obj.experience.every(
         (e) => Array.isArray(e && e.bullets) && e.bullets.some((b) => typeof b === "string" && b.trim().length > 20)
       );
-      if (!hasBullet) {
-        const realName = typeof obj.name === "string" && obj.name !== "string" && obj.name.trim().length > 2;
-        const realSummary = typeof obj.summary === "string" && obj.summary.trim().length >= 80;
-        const realJobs = obj.experience.filter(
-          (e) =>
-            e &&
-            typeof e.company === "string" &&
-            e.company !== "string" &&
-            e.company.trim().length > 1 &&
-            typeof e.title === "string" &&
-            e.title !== "string" &&
-            e.title.trim().length > 1
-        ).length;
-        if (!(realName && realSummary && realJobs >= 1)) return true;
-      }
+      if (!allJobsHaveBullets) return true;
       // Any skills category with [] (Languages/Backend/Cloud/…) = incomplete — keep polling /
       // do not treat as a finished resume reply.
       const skills = obj.skills;
@@ -16230,8 +16211,10 @@ function updateRenderButtonState() {
 }
 
 function resumeHasRealExperienceBullets(resume) {
-  if (!resume || !Array.isArray(resume.experience)) return false;
-  return resume.experience.some(
+  // Every company/role must have real bullets — any experience.bullets: [] means incomplete
+  // generation (same rule as empty skills categories).
+  if (!resume || !Array.isArray(resume.experience) || !resume.experience.length) return false;
+  return resume.experience.every(
     (e) =>
       Array.isArray(e && e.bullets) &&
       e.bullets.some((b) => typeof b === "string" && b.trim().length > 20)
@@ -16271,10 +16254,9 @@ function validateResumeShape(resume) {
   if (!first || first.title === "string" || first.company === "string") {
     return ["real experience titles/companies (got schema placeholder)"];
   }
-  // Empty experience.bullets [] or skills category lists [] = weak/truncated GPT reply.
-  // Never copy that into the Resume JSON textarea (and Generate PDF also refuses it).
+  // Any experience.bullets [] or skills category [] = truncated GPT reply — not generated.
   if (!resumeHasRealExperienceBullets(resume)) {
-    return ["experience bullets (got empty [] — regenerate; reply was incomplete)"];
+    return ["experience bullets (any company with bullets: [] — regenerate; not a finished reply)"];
   }
   if (!resumeHasRealSkills(resume)) {
     return ["skills (any empty [] category like Languages/Backend — regenerate; not a finished reply)"];
