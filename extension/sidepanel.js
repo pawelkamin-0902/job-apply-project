@@ -385,6 +385,107 @@ function withTimeout(promise, ms, label) {
   ]);
 }
 
+// gpt-auto writeback: deliver resume/cover fields to the originating job panel by baked tabId,
+// even if the user focused the ChatGPT tab mid-run (side panel UI may not be the one on screen).
+const PANEL_FIELD_UPDATE_TYPE = "PANEL_FIELD_UPDATE";
+const PANEL_FIELD_UPDATE_TTL_MS = 15 * 60 * 1000;
+
+function panelFieldUpdateStorageKey(ownerTabId) {
+  return `panelFieldUpdate:${ownerTabId}`;
+}
+
+async function publishPanelFieldUpdate(ownerTabId, fields) {
+  if (ownerTabId == null || !fields || typeof fields !== "object") return;
+  const entry = { ...fields, ownerTabId, ts: Date.now() };
+  const key = panelFieldUpdateStorageKey(ownerTabId);
+  try {
+    await chrome.storage.session.set({ [key]: entry });
+  } catch {
+    try {
+      await chrome.storage.local.set({ [key]: entry });
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    chrome.runtime.sendMessage({ type: PANEL_FIELD_UPDATE_TYPE, ownerTabId, ...fields });
+  } catch {
+    /* no receiver yet — storage reclaim covers that */
+  }
+}
+
+async function clearPanelFieldUpdate(ownerTabId) {
+  if (ownerTabId == null) return;
+  const key = panelFieldUpdateStorageKey(ownerTabId);
+  try {
+    await chrome.storage.session.remove(key);
+  } catch {
+    /* ignore */
+  }
+  try {
+    await chrome.storage.local.remove(key);
+  } catch {
+    /* ignore */
+  }
+}
+
+function applyPanelFieldUpdate(fields) {
+  if (!fields || typeof fields !== "object") return false;
+  let applied = false;
+  if (fields.resumeJson != null && el("resumeJson")) {
+    el("resumeJson").value = String(fields.resumeJson);
+    if (typeof updateRenderButtonState === "function") updateRenderButtonState();
+    applied = true;
+  }
+  if (fields.coverLetter != null && el("coverLetter")) {
+    el("coverLetter").value = String(fields.coverLetter);
+    applied = true;
+  }
+  if (fields.generateStatus != null && el("generateResult")) {
+    el("generateResult").textContent = String(fields.generateStatus);
+    applied = true;
+  }
+  if (fields.switchToTab && typeof switchPanelTab === "function") {
+    try {
+      switchPanelTab(fields.switchToTab);
+    } catch {
+      /* ignore */
+    }
+  }
+  return applied;
+}
+
+async function reclaimPendingPanelFields() {
+  if (myTabId == null) return;
+  const key = panelFieldUpdateStorageKey(myTabId);
+  let entry = null;
+  try {
+    const bag = await chrome.storage.session.get(key);
+    entry = bag && bag[key];
+  } catch {
+    entry = null;
+  }
+  if (!entry) {
+    try {
+      const bag = await chrome.storage.local.get(key);
+      entry = bag && bag[key];
+    } catch {
+      entry = null;
+    }
+  }
+  if (!entry || !entry.ts || Date.now() - entry.ts > PANEL_FIELD_UPDATE_TTL_MS) return;
+  // Only reclaim into empty fields so we don't clobber edits the user already made.
+  const resumeEmpty = !(el("resumeJson") && el("resumeJson").value.trim());
+  const coverEmpty = !(el("coverLetter") && el("coverLetter").value.trim());
+  const filtered = { ...entry };
+  if (!resumeEmpty) delete filtered.resumeJson;
+  if (!coverEmpty) delete filtered.coverLetter;
+  if (!filtered.resumeJson && !filtered.coverLetter && !filtered.generateStatus) return;
+  if (applyPanelFieldUpdate(filtered)) {
+    await clearPanelFieldUpdate(myTabId);
+  }
+}
+
 // expectKind: "resume" | "answers" | "cover". Shared lifecycle for every gpt-auto caller.
 async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, expectKind = "resume") {
   const notify = (msg) => {
@@ -396,16 +497,27 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
   };
   const wantAnswers = expectKind === "answers";
   const wantCover = expectKind === "cover";
-  let previousTabId = null;
+  // Prefer the panel's baked job-tab id as the restore target (stable if user focuses GPT mid-run).
+  let previousTabId = myTabId;
   let previousWindowId = null;
   try {
-    const [prev] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (prev && prev.id != null) {
-      previousTabId = prev.id;
-      previousWindowId = prev.windowId != null ? prev.windowId : null;
+    if (previousTabId != null) {
+      const owned = await chrome.tabs.get(previousTabId);
+      if (owned && owned.windowId != null) previousWindowId = owned.windowId;
     }
   } catch {
-    /* ignore */
+    previousTabId = null;
+  }
+  if (previousTabId == null) {
+    try {
+      const [prev] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (prev && prev.id != null) {
+        previousTabId = prev.id;
+        previousWindowId = prev.windowId != null ? prev.windowId : null;
+      }
+    } catch {
+      /* ignore */
+    }
   }
 
   notify(`creating tab (expect=${expectKind})...`);
@@ -431,6 +543,31 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
       }
     } catch {
       /* tabs may be gone */
+    }
+  }
+
+  async function deleteConversationBestEffort(label) {
+    if (!deleteConversation) {
+      notify(`${label}: delete skipped (setting off)`);
+      return;
+    }
+    notify(`${label}: deleting conversation (max 8s, then close anyway)...`);
+    try {
+      const delInj = await withTimeout(
+        chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: deleteChatGptConversationInPage,
+        }),
+        8000,
+        "ChatGPT delete conversation"
+      );
+      const deleteResult = delInj && delInj[0] && delInj[0].result;
+      notify(`${label} delete result: ${JSON.stringify(deleteResult || null)}`);
+      if (!(deleteResult && deleteResult.deleted)) {
+        notify(`${label}: delete UI miss — still closing the ChatGPT tab`);
+      }
+    } catch (err) {
+      notify(`${label}: delete skipped (${err && err.message ? err.message : err}) — still closing`);
     }
   }
   try {
@@ -630,49 +767,19 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
       }
     }
     if (!text) {
-      if (deleteConversation) {
-        notify("phase2 failed; attempting delete before abort...");
-        try {
-          const [delInj] = await chrome.scripting.executeScript({
-            target: { tabId: tab.id },
-            func: deleteChatGptConversationInPage,
-          });
-          notify(`phase3 (on failure) delete result: ${JSON.stringify((delInj && delInj.result) || null)}`);
-        } catch (err) {
-          notify(`phase3 (on failure) delete threw: ${err && err.message ? err.message : err}`);
-        }
-      }
+      await deleteConversationBestEffort("phase3 (on failure)");
       throw new Error(
         "No response came back from the ChatGPT tab. Generation may have finished in the UI, but the extension could not read the assistant message."
       );
     }
 
-    if (deleteConversation) {
-      notify("phase3: deleting conversation (try all known ChatGPT menu styles)...");
-      let deleteResult = null;
-      try {
-        const [delInj] = await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          func: deleteChatGptConversationInPage,
-        });
-        deleteResult = delInj && delInj.result;
-      } catch (err) {
-        notify(`phase3 delete threw: ${err && err.message ? err.message : err}`);
-      }
-      notify(`phase3 delete result: ${JSON.stringify(deleteResult || null)}`);
-      // Delete is best-effort across UI styles; tab close below always runs.
-      if (!(deleteResult && deleteResult.deleted)) {
-        notify("phase3: delete UI miss — still closing the ChatGPT tab");
-      }
-    } else {
-      notify("phase3: delete skipped (setting off)");
-    }
+    await deleteConversationBestEffort("phase3");
 
     return text;
   } finally {
-    // Always close the automation tab (resume / answers / cover), even if delete menu failed.
-    // Only jump back to the caller tab if ChatGPT was the focused tab — otherwise leave
-    // whatever window/tab the user is looking at alone (multi-window: don't snap to "first").
+    // Always close the automation tab (resume / answers / cover), even if delete timed out
+    // or the user is focused on ChatGPT. Then restore the originating job tab when GPT was
+    // active so the filled resume/cover panel is visible again.
     let gptWasActive = false;
     try {
       const gpt = await chrome.tabs.get(tab.id);
@@ -684,11 +791,17 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
       await chrome.tabs.remove(tab.id);
       notify(`closed ChatGPT tab ${tab.id}`);
     } catch {
-      /* Tab may already be closed */
-    }
-    if (gptWasActive && previousTabId != null) {
       try {
-        await chrome.tabs.update(previousTabId, { active: true });
+        await chrome.tabs.remove(tab.id);
+        notify(`closed ChatGPT tab ${tab.id} (retry)`);
+      } catch {
+        /* Tab may already be closed */
+      }
+    }
+    const restoreId = previousTabId != null ? previousTabId : myTabId;
+    if (gptWasActive && restoreId != null) {
+      try {
+        await chrome.tabs.update(restoreId, { active: true });
         if (previousWindowId != null) {
           try {
             await chrome.windows.update(previousWindowId, { focused: true });
@@ -696,7 +809,7 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
             /* ignore */
           }
         }
-        notify(`left ChatGPT → restored caller tab ${previousTabId}`);
+        notify(`left ChatGPT → restored job tab ${restoreId}`);
       } catch {
         /* Job tab may already be gone */
       }
@@ -16035,6 +16148,11 @@ async function generateCoverLetterText({ statusEl = el("generateResult"), quiet 
     }
     el("coverLetter").value = text;
     if (!quiet) statusEl.textContent = "Cover letter generated. Review below, then Generate PDF.";
+    await publishPanelFieldUpdate(myTabId, {
+      coverLetter: text,
+      generateStatus: quiet ? undefined : "Cover letter generated. Review below, then Generate PDF.",
+      switchToTab: "tab-resume",
+    });
     return text;
   }
 
@@ -16120,9 +16238,18 @@ el("generateBtn").addEventListener("click", async () => {
         throw new Error(`ChatGPT's reply doesn't match the expected resume shape. Missing/wrong: ${missing.join(", ")}`);
       }
 
-      el("resumeJson").value = JSON.stringify(parsed, null, 2);
+      const resumeJson = JSON.stringify(parsed, null, 2);
+      const generateStatus = `Generated via ChatGPT for ${parsed.name || body.company}. Review/edit the JSON below, then Generate PDF.`;
+      el("resumeJson").value = resumeJson;
       updateRenderButtonState();
-      genResultEl.textContent = `Generated via ChatGPT for ${parsed.name || body.company}. Review/edit the JSON below, then Generate PDF.`;
+      genResultEl.textContent = generateStatus;
+      // Deliver by baked job-tab id so the originating panel gets the JSON even if the user
+      // focused the ChatGPT tab mid-run (that panel may not be the one currently on screen).
+      await publishPanelFieldUpdate(myTabId, {
+        resumeJson,
+        generateStatus,
+        switchToTab: "tab-resume",
+      });
     } else {
       genResultEl.textContent = "Generating via API (takes a few seconds)...";
       const data = await apiFetch("/generate", { method: "POST", body: JSON.stringify(body) });
@@ -17302,14 +17429,17 @@ window.addEventListener("focus", () => {
   refreshStatus();
   updateJobContextPreview();
   applyTailorMode();
+  reclaimPendingPanelFields();
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
     refreshStatus();
     updateJobContextPreview();
     applyTailorMode();
+    reclaimPendingPanelFields();
   }
 });
+reclaimPendingPanelFields();
 
 // Global keyboard shortcuts (manifest.json's "commands", relayed by background.js's
 // chrome.commands.onCommand listener) - every open side panel instance receives this same
@@ -17339,7 +17469,15 @@ const SHORTCUT_PANEL_TAB = {
 };
 // TEMPORARY diagnostic logging - see background.js's own note on the same investigation.
 chrome.runtime.onMessage.addListener((message) => {
-  if (!message || message.type !== "SHORTCUT") return;
+  if (!message) return;
+  if (message.type === PANEL_FIELD_UPDATE_TYPE) {
+    if (message.ownerTabId !== myTabId) return;
+    if (applyPanelFieldUpdate(message)) {
+      clearPanelFieldUpdate(myTabId);
+    }
+    return;
+  }
+  if (message.type !== "SHORTCUT") return;
   console.log("[shortcut-debug] panel received message:", message, "myTabId:", myTabId);
   if (message.tabId !== myTabId) {
     console.log("[shortcut-debug] ignored - not this panel's tab");
