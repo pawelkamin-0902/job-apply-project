@@ -16271,27 +16271,46 @@ function stripCoverLetterMarkdown(text) {
     .trim();
 }
 
-async function generateCoverLetterText({ statusEl = el("generateResult"), quiet = false } = {}) {
+async function generateCoverLetterText({ statusEl = null, quiet = false } = {}) {
+  const resultEl =
+    statusEl ||
+    el("coverLetterResult") ||
+    el("generateResult");
   const company = el("company").value.trim();
   const job_description = el("jobDescription").value.trim();
   const job_url = el("jobUrl").value.trim() || null;
-  const resume = parseResumeJsonFromPanel();
   if (!company || !job_description) {
     throw new Error("Fill in company and job description first.");
   }
-  if (!resume) {
-    throw new Error("Resume JSON must be valid before generating a cover letter.");
-  }
-  const missing = validateResumeShape(resume);
-  if (missing.length) {
-    throw new Error(`Resume JSON is incomplete: ${missing.join(", ")}`);
+
+  // Tailor mode → Resume JSON. Uploaded-resume mode → plain text from the selected file
+  // (same grounding Auto Fill already uses). Cover letter UI is shared across both modes.
+  let resume = null;
+  let resume_text = null;
+  if (isUploadedResumeMode()) {
+    const ctx = await getResumeContextForAutofill();
+    resume_text = ctx && ctx.resume_text ? String(ctx.resume_text).trim() : "";
+    if (!resume_text) {
+      throw new Error(
+        "Select an uploaded resume in 1 · Job (or wait for text extraction) before generating a cover letter."
+      );
+    }
+  } else {
+    resume = parseResumeJsonFromPanel();
+    if (!resume) {
+      throw new Error("Resume JSON must be valid before generating a cover letter.");
+    }
+    const missing = validateResumeShape(resume);
+    if (missing.length) {
+      throw new Error(`Resume JSON is incomplete: ${missing.join(", ")}`);
+    }
   }
 
-  const body = { company, job_description, job_url, resume };
+  const body = { company, job_description, job_url, resume, resume_text };
   const { provider: providerValue } = await apiFetch("/settings");
 
   if (providerValue === "gpt") {
-    if (!quiet) statusEl.textContent = "Building cover letter prompt...";
+    if (!quiet && resultEl) resultEl.textContent = "Building cover letter prompt...";
     const promptData = await apiFetch("/cover-letter-prompt-preview", {
       method: "POST",
       body: JSON.stringify(body),
@@ -16307,8 +16326,8 @@ async function generateCoverLetterText({ statusEl = el("generateResult"), quiet 
 
   if (providerValue === "gpt-auto" || providerValue === "gpt-auto-headless") {
     const isHeadless = providerValue === "gpt-auto-headless";
-    if (!quiet) {
-      statusEl.textContent = isHeadless
+    if (!quiet && resultEl) {
+      resultEl.textContent = isHeadless
         ? "Generating cover letter (headless ChatGPT)..."
         : "Generating cover letter via ChatGPT tab...";
     }
@@ -16320,44 +16339,48 @@ async function generateCoverLetterText({ statusEl = el("generateResult"), quiet 
     lastSavedDirCompany = company;
     const combined = `${promptData.system_prompt}\n\n${promptData.user_message}`;
     const { delete_gpt_conversations: deleteConversation = true } = await apiFetch("/settings");
-    const coverBaseStatus = statusEl.textContent || "Generating cover letter via ChatGPT tab...";
+    const coverBaseStatus =
+      (resultEl && resultEl.textContent) || "Generating cover letter via ChatGPT tab...";
     // Same shared runChatGptPrompt as resume Generate JSON / Auto Fill answers.
     const rawResponse = isHeadless
       ? await runChatGptPromptHeadless(combined, deleteConversation)
       : await runChatGptPrompt(combined, deleteConversation, (step) => {
-          if (!quiet) statusEl.textContent = `${coverBaseStatus}\n[${new Date().toLocaleTimeString()}] ${step}`;
+          if (!quiet && resultEl) {
+            resultEl.textContent = `${coverBaseStatus}\n[${new Date().toLocaleTimeString()}] ${step}`;
+          }
         }, "cover");
     const text = stripCoverLetterMarkdown(rawResponse);
     if (text.length < 40) {
       throw new Error("ChatGPT cover letter reply was too short.");
     }
     el("coverLetter").value = text;
-    if (!quiet) statusEl.textContent = "Cover letter generated. Review below, then Generate PDF.";
+    if (!quiet && resultEl) resultEl.textContent = "Cover letter generated. Review below.";
     await publishPanelFieldUpdate(myTabId, {
       coverLetter: text,
-      generateStatus: quiet ? undefined : "Cover letter generated. Review below, then Generate PDF.",
+      generateStatus: quiet ? undefined : "Cover letter generated. Review below.",
       switchToTab: "tab-resume",
     });
     return text;
   }
 
-  if (!quiet) statusEl.textContent = "Generating cover letter...";
+  if (!quiet && resultEl) resultEl.textContent = "Generating cover letter...";
   const data = await apiFetch("/generate-cover-letter", { method: "POST", body: JSON.stringify(body) });
   lastSavedDir = data.saved_dir;
   lastSavedDirCompany = company;
   el("coverLetter").value = data.text;
-  if (!quiet) {
-    statusEl.textContent = `Cover letter generated.${formatApiCostLine(data)} Review below, then Generate PDF.`;
+  if (!quiet && resultEl) {
+    resultEl.textContent = `Cover letter generated.${formatApiCostLine(data)} Review below.`;
   }
   return data.text;
 }
 
 el("generateCoverLetterBtn").addEventListener("click", async () => {
   el("generateCoverLetterBtn").disabled = true;
+  const resultEl = el("coverLetterResult") || el("generateResult");
   try {
-    await generateCoverLetterText();
+    await generateCoverLetterText({ statusEl: resultEl });
   } catch (err) {
-    el("generateResult").textContent = err.message;
+    if (resultEl) resultEl.textContent = err.message;
   } finally {
     el("generateCoverLetterBtn").disabled = false;
   }

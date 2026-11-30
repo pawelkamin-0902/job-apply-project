@@ -182,7 +182,9 @@ class CoverLetterGenerateRequest(BaseModel):
     company: str
     job_description: str
     job_url: str | None = None
-    resume: dict
+    # Tailor mode: structured Resume JSON. Uploaded-resume mode: omit and send resume_text.
+    resume: dict | None = None
+    resume_text: str | None = None
 
 
 class CoverLetterGenerateResponse(BaseModel):

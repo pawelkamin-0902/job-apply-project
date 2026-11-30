@@ -434,11 +434,25 @@ def build_cover_letter_system_prompt() -> str:
     )
 
 
-def build_cover_letter_user_message(job_description: str, resume: dict) -> str:
+def build_cover_letter_user_message(
+    job_description: str,
+    resume: dict | None = None,
+    resume_text: str | None = None,
+) -> str:
+    """Ground the letter in tailored JSON and/or uploaded resume plain text."""
+    resume_parts: list[str] = []
+    if resume:
+        resume_parts.append(json.dumps(resume, indent=2))
+    text = (resume_text or "").strip()
+    if text:
+        if len(text) > 14000:
+            text = text[:14000].rstrip() + "\n…[resume text truncated]"
+        resume_parts.append(text)
+    resume_block = "\n\n".join(resume_parts).strip() or "(no resume provided)"
     return (
         "This is job description.\n\n"
         f"{job_description.strip()}\n\n"
         "This is resume.\n\n"
-        f"{json.dumps(resume, indent=2)}\n\n"
+        f"{resume_block}\n\n"
         "Give me cover letter with no bold, plain text."
     )

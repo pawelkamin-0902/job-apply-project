@@ -802,13 +802,26 @@ async def _generate_cover_letter_text(settings, system_prompt: str, user_message
         raise HTTPException(status_code=502, detail=f"Cover letter generation failed: {exc}") from exc
 
 
+def _cover_letter_has_resume_grounding(body: CoverLetterGenerateRequest) -> bool:
+    if body.resume and isinstance(body.resume, dict) and body.resume:
+        return True
+    return bool((body.resume_text or "").strip())
+
+
 @app.post("/cover-letter-prompt-preview", response_model=PromptPreview, dependencies=[Depends(verify_token)])
 async def cover_letter_prompt_preview(
     body: CoverLetterGenerateRequest, active_person: str = Depends(get_active_person)
 ) -> PromptPreview:
+    if not _cover_letter_has_resume_grounding(body):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide tailored resume JSON or uploaded resume_text before generating a cover letter.",
+        )
     settings = store.get_settings()
     system_prompt = build_cover_letter_system_prompt()
-    user_message = build_cover_letter_user_message(body.job_description, body.resume)
+    user_message = build_cover_letter_user_message(
+        body.job_description, body.resume, body.resume_text
+    )
 
     save_dir = compute_save_dir(settings.apply_root_dir, active_person, body.company)
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -825,9 +838,16 @@ async def cover_letter_prompt_preview(
 async def generate_cover_letter(
     body: CoverLetterGenerateRequest, active_person: str = Depends(get_active_person)
 ) -> CoverLetterGenerateResponse:
+    if not _cover_letter_has_resume_grounding(body):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide tailored resume JSON or uploaded resume_text before generating a cover letter.",
+        )
     settings = store.get_settings()
     system_prompt = build_cover_letter_system_prompt()
-    user_message = build_cover_letter_user_message(body.job_description, body.resume)
+    user_message = build_cover_letter_user_message(
+        body.job_description, body.resume, body.resume_text
+    )
 
     payload = await _generate_cover_letter_text(settings, system_prompt, user_message)
     result_text = payload.get("result")
