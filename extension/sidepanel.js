@@ -9611,91 +9611,288 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       return document.querySelectorAll('input[id^="work_title_"]').length;
     }
 
-    const needed = Math.min(exp.length, 12);
-    for (let guard = 0; guard < 16 && countCards() < needed; guard++) {
-      if (!addBtn || addBtn.disabled) break;
-      try {
-        addBtn.click();
-      } catch {
-        break;
-      }
-      await sleep(250);
+    function cardCompanyDisplay(index1) {
+      const select = document.getElementById(`work_company_${index1}`);
+      const fromSelect = String((select && select.value) || "").trim();
+      if (fromSelect) return fromSelect;
+      const control = document.getElementById(`work_company_${index1}-ts-control`);
+      const wrap = control && control.closest && control.closest(".ts-wrapper");
+      const item = wrap && wrap.querySelector(".item");
+      return String((item && (item.textContent || "")) || "").replace(/\s+/g, " ").trim();
     }
-    console.info(
-      `[Auto Fill][work-exp] dropbox-style cards=${countCards()} profileJobs=${exp.length}`
-    );
+
+    function cardHasHistory(index1) {
+      if (cardCompanyDisplay(index1)) return true;
+      const title = document.getElementById(`work_title_${index1}`);
+      return Boolean(title && String(title.value || "").trim());
+    }
+
+    function companyCommitted(index1, company) {
+      const want = String(company || "")
+        .trim()
+        .toLowerCase();
+      if (!want) return false;
+      const got = cardCompanyDisplay(index1).toLowerCase();
+      return got === want || got.includes(want) || want.includes(got);
+    }
+
+    // www-dropbox-jobs-20261201T182123Z: select.tomselect is a MAIN-world expando — invisible
+    // from isolated executeScript. Bridge via an inline page script when CSP allows.
+    function setTomSelectViaPageWorld(selectId, company) {
+      return new Promise((resolve) => {
+        const token = `__af_ts_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const onMsg = (ev) => {
+          if (!ev || !ev.data || ev.data.type !== token) return;
+          window.removeEventListener("message", onMsg);
+          resolve(Boolean(ev.data.ok));
+        };
+        window.addEventListener("message", onMsg);
+        let script;
+        try {
+          script = document.createElement("script");
+          script.textContent = `(() => {
+            let ok = false;
+            try {
+              const el = document.getElementById(${JSON.stringify(selectId)});
+              const ts = el && el.tomselect;
+              const company = ${JSON.stringify(company)};
+              if (ts && typeof ts.addOption === "function" && typeof ts.setValue === "function") {
+                ts.addOption({ value: company, text: company });
+                ts.setValue(company, true);
+                const cur = String((typeof ts.getValue === "function" && ts.getValue()) || el.value || "");
+                ok = cur === company || cur.toLowerCase() === company.toLowerCase();
+              }
+            } catch (e) { ok = false; }
+            window.postMessage({ type: ${JSON.stringify(token)}, ok: ok }, "*");
+          })();`;
+          (document.documentElement || document.head).appendChild(script);
+          script.remove();
+        } catch {
+          window.removeEventListener("message", onMsg);
+          resolve(false);
+          return;
+        }
+        setTimeout(() => {
+          window.removeEventListener("message", onMsg);
+          resolve(false);
+        }, 1200);
+      });
+    }
 
     async function fillCompanyField(index1, company) {
       if (!company) return false;
-      const select = document.getElementById(`work_company_${index1}`);
+      const selectId = `work_company_${index1}`;
+      const select = document.getElementById(selectId);
       const control =
-        document.getElementById(`work_company_${index1}-ts-control`) ||
+        document.getElementById(`${selectId}-ts-control`) ||
         (select &&
+          select.closest &&
+          select.closest(".mb-3, .col-12, .row, div") &&
           select.parentElement &&
           select.parentElement.querySelector(".ts-control input, input[role='combobox']"));
-      // Tom Select API when present (Dropbox company picker).
+      if (select) touched.add(select);
+      if (control) touched.add(control);
+
+      if (companyCommitted(index1, company)) return true;
+
+      // 1) MAIN-world Tom Select API (isolated world cannot see el.tomselect).
+      if (await setTomSelectViaPageWorld(selectId, company)) {
+        if (companyCommitted(index1, company)) return true;
+      }
+
+      // Direct API if somehow reachable in this world (tests / rare embeds).
       const ts = select && select.tomselect;
       if (ts && typeof ts.addOption === "function" && typeof ts.setValue === "function") {
         try {
           ts.addOption({ value: company, text: company });
           ts.setValue(company, true);
-          if (select) touched.add(select);
-          if (control) touched.add(control);
-          return true;
+          if (companyCommitted(index1, company)) return true;
         } catch {
           /* fall through */
         }
       }
+
+      // 2) Drive the visible Tom Select control: type → click option / Create → verify.
+      // www-dropbox-jobs-20261201T182123Z: appending a bare <option> left wrappers `.invalid`
+      // with no `.item` chip — the UI never committed.
       if (control) {
-        control.focus();
+        try {
+          control.scrollIntoView({ block: "center", inline: "nearest" });
+        } catch {
+          /* ignore */
+        }
+        try {
+          control.click();
+          control.focus();
+        } catch {
+          /* ignore */
+        }
+        await sleep(80);
+        nativeSet(control, "");
         await sleep(40);
         nativeSet(control, company);
-        control.dispatchEvent(
-          new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true })
-        );
-        control.dispatchEvent(
-          new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true })
-        );
-        await sleep(120);
-        // If still empty, try selecting an existing option / create via the hidden <select>.
-        if (select) {
-          const opt = [...select.options].find(
-            (o) => (o.value || o.textContent || "").trim().toLowerCase() === company.toLowerCase()
-          );
-          if (opt) {
-            await setSelectValue(select, opt.value || opt.textContent);
-          } else {
-            const created = document.createElement("option");
-            created.value = company;
-            created.textContent = company;
-            select.appendChild(created);
-            await setSelectValue(select, company);
+        await sleep(200);
+
+        const dropdown =
+          document.getElementById(`${selectId}-ts-dropdown`) ||
+          (control.closest &&
+            control.closest(".ts-wrapper") &&
+            control.closest(".ts-wrapper").querySelector(".ts-dropdown-content, .ts-dropdown"));
+
+        let picked = false;
+        for (let poll = 0; poll < 12 && !picked; poll++) {
+          const opts = dropdown
+            ? [
+                ...dropdown.querySelectorAll(
+                  "[data-selectable], .option, .create, [role='option'], .ts-option"
+                ),
+              ]
+            : [];
+          const want = company.toLowerCase();
+          const match =
+            opts.find((o) => ((o.textContent || "").replace(/\s+/g, " ").trim().toLowerCase() === want)) ||
+            opts.find((o) => /add\b/i.test(o.textContent || "") && (o.textContent || "").toLowerCase().includes(want)) ||
+            opts.find((o) => ((o.textContent || "").toLowerCase().includes(want)));
+          if (match) {
+            try {
+              if (typeof simulateClick === "function") simulateClick(match);
+              else match.click();
+            } catch {
+              try {
+                match.click();
+              } catch {
+                /* ignore */
+              }
+            }
+            picked = true;
+            await sleep(180);
+            break;
           }
-          touched.add(select);
+          if (poll === 3 || poll === 7) {
+            control.dispatchEvent(
+              new KeyboardEvent("keydown", {
+                key: "Enter",
+                code: "Enter",
+                keyCode: 13,
+                bubbles: true,
+                cancelable: true,
+              })
+            );
+            control.dispatchEvent(
+              new KeyboardEvent("keyup", {
+                key: "Enter",
+                code: "Enter",
+                keyCode: 13,
+                bubbles: true,
+                cancelable: true,
+              })
+            );
+          }
+          await sleep(100);
         }
-        touched.add(control);
-        return true;
+
+        if (!companyCommitted(index1, company)) {
+          // Last resort: Tab/Enter to accept create-on-blur behavior.
+          control.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: "Enter",
+              code: "Enter",
+              keyCode: 13,
+              bubbles: true,
+              cancelable: true,
+            })
+          );
+          try {
+            control.blur();
+          } catch {
+            /* ignore */
+          }
+          await sleep(150);
+        }
+
+        const ok = companyCommitted(index1, company);
+        if (!ok) {
+          console.warn(
+            `[Auto Fill][work-exp] company Tom Select FAILED for slot ${index1} ("${company}") display="${cardCompanyDisplay(index1)}"`
+          );
+        }
+        return ok;
       }
+
       if (select) {
         const ok = await fillSingle(select, company);
-        touched.add(select);
-        return ok;
+        return ok && companyCommitted(index1, company);
       }
       return false;
     }
 
-    for (let i = 0; i < needed; i++) {
-      const index1 = i + 1;
-      const entry = exp[i];
+    const existingBefore = countCards();
+    let historyCount = 0;
+    for (let i = 1; i <= existingBefore; i++) {
+      if (cardHasHistory(i)) historyCount++;
+    }
+    // Already-imported LinkedIn/prior employment rows: do not click Add (would invent blank
+    // duplicates). www-dropbox-jobs-20261201T182123Z + user request.
+    const needed = Math.min(exp.length, 12);
+    if (historyCount > 0) {
+      console.info(
+        `[Auto Fill][work-exp] skip Add — ${historyCount}/${existingBefore} cards already have company/title history`
+      );
+    } else {
+      for (let guard = 0; guard < 16 && countCards() < needed; guard++) {
+        if (!addBtn || addBtn.disabled) break;
+        try {
+          addBtn.click();
+        } catch {
+          break;
+        }
+        await sleep(250);
+      }
+    }
+    const cardCount = countCards();
+    console.info(
+      `[Auto Fill][work-exp] dropbox-style cards=${cardCount} profileJobs=${exp.length} historyCards=${historyCount}`
+    );
+
+    // Map profile jobs onto cards: skip slots that already have history when we skipped Add
+    // (keep imported rows); otherwise fill 1..needed as before.
+    let profileIdx = 0;
+    for (let index1 = 1; index1 <= cardCount && profileIdx < exp.length; index1++) {
+      const already = cardHasHistory(index1);
+      if (historyCount > 0 && already) {
+        // Leave imported row alone; mark controls touched so the generic loop doesn't GPT them.
+        for (const id of [
+          `work_title_${index1}`,
+          `work_company_${index1}`,
+          `work_company_${index1}-ts-control`,
+          `work_current_${index1}`,
+          `work_startdate_${index1}`,
+          `work_enddate_${index1}`,
+        ]) {
+          const el = document.getElementById(id);
+          if (el) touched.add(el);
+        }
+        const shown = cardCompanyDisplay(index1) || "(existing)";
+        filledOut.push({
+          label: `Work Experience ${index1} - Company`,
+          value: shown,
+          source: "already-set",
+        });
+        continue;
+      }
+
+      const entry = exp[profileIdx++];
       if (!entry) continue;
       const prefix = `Work Experience ${index1}`;
       const { start, end, isPresent } = resolveExperienceDateRange(entry);
 
       const titleInput = document.getElementById(`work_title_${index1}`);
       if (titleInput && entry.title) {
-        await fillSingle(titleInput, entry.title);
+        const titleOk = await fillSingle(titleInput, entry.title);
         touched.add(titleInput);
-        filledOut.push({ label: `${prefix} - Job Title`, value: entry.title, source: "profile" });
+        if (titleOk || String(titleInput.value || "").trim()) {
+          filledOut.push({ label: `${prefix} - Job Title`, value: entry.title, source: "profile" });
+        }
       }
 
       if (entry.company) {
