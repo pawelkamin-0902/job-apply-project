@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  if (window.__afWidgets && window.__afWidgets.__version === "6") return;
+  if (window.__afWidgets && window.__afWidgets.__version === "7") return;
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
@@ -303,19 +303,45 @@
     }
   }
 
-  function workdayPromptIsLoading() {
-    for (const n of document.querySelectorAll('[aria-busy="true"], [role="progressbar"]')) {
-      if (isVisible(n)) return true;
-    }
-    // Bouncing-dot loaders near an open prompt (no stable automation id).
-    for (const n of document.querySelectorAll(
-      '[data-automation-id*="loading" i], [class*="loading" i], [data-automation-id="responsiveMonikerPrompt"] *'
+  /** Only real busy indicators near the open prompt — never global class*="loading"
+   *  (myhrabc 20261201T203155Z: false positives skipped option picks forever). */
+  function workdayPromptIsLoading(anchor) {
+    const root = workdayPromptRoot(anchor);
+    const scopes = [];
+    if (root) scopes.push(root);
+    for (const pop of document.querySelectorAll(
+      '[data-automation-id*="promptDropDown"], [data-automation-id*="popup"], [data-automation-id="responsiveMonikerPrompt"], [class*="wd-popup"]'
     )) {
-      if (!isVisible(n)) continue;
-      const cls = String(n.className || "");
-      if (/loading|spinner|busy|progress/i.test(cls)) return true;
+      if (isVisible(pop)) scopes.push(pop);
+    }
+    if (!scopes.length) scopes.push(document);
+    for (const scope of scopes) {
+      for (const n of scope.querySelectorAll('[aria-busy="true"], [role="progressbar"]')) {
+        if (isVisible(n)) return true;
+      }
+      for (const n of scope.querySelectorAll(
+        '[data-automation-id*="loading" i], [data-automation-id*="spinner" i], [data-automation-id*="busy" i]'
+      )) {
+        if (isVisible(n)) return true;
+      }
     }
     return false;
+  }
+
+  async function waitPromptIdle(anchor, { timeoutMs = 4000, wantOptions = false } = {}) {
+    const start = Date.now();
+    let sawLoad = false;
+    while (Date.now() - start < timeoutMs) {
+      const loading = workdayPromptIsLoading(anchor);
+      if (loading) sawLoad = true;
+      const opts = collectPromptOptions(anchor);
+      if (!loading && (!wantOptions || opts.length > 0 || (sawLoad && Date.now() - start > 400))) {
+        return opts;
+      }
+      if (!loading && !wantOptions && Date.now() - start > 250) return opts;
+      await sleep(100);
+    }
+    return collectPromptOptions(anchor);
   }
 
   function typeWorkdaySearch(el, text) {
@@ -408,9 +434,10 @@
   }
 
   /**
-   * Async typeahead: type → Enter → wait for load → click first match.
-   * Hear-about: never click promptSearchButton (opens empty panel stuck on bouncing dots —
-   * entrust 20261201T202825Z). Cap 2 attempts if still empty.
+   * Hear-about / Workday source:
+   *   1) open  2) wait until loading finishes  3) type  4) Enter  5) wait  6) select
+   * Never click promptSearchButton for hear-about (empty Expanded spinner).
+   * Cap 2 attempts if still empty.
    */
   async function fillAsyncTypeahead(element, desiredText, opts) {
     const options = opts || {};
@@ -440,9 +467,122 @@
     }
 
     const want = String(desiredText).trim();
-    const runOneAttempt = async (attemptNo) => {
+
+    const resolveSearchEl = () => {
+      let searchEl = element;
+      const root = workdayPromptRoot(element);
+      if (root) {
+        const box =
+          root.querySelector('[data-automation-id="searchBox"]') ||
+          root.querySelector('input[data-uxi-widget-type="selectinput"]');
+        if (box && isVisible(box)) searchEl = box;
+      }
+      return searchEl;
+    };
+
+    const pickFrom = (optsList) => {
+      let match = pickOption(optsList, desiredText, { hearAbout });
+      if (!match && hearAbout && /^linkedin$/i.test(want) && optsList.length) {
+        match =
+          optsList.find((o) => /linkedin/i.test(o.text) && !looksLikePhoneCodeOption(o.text)) || null;
+      }
+      return match;
+    };
+
+    const runHearAboutAttempt = async (attemptNo) => {
       console.info(
-        `[Auto Fill][async-typeahead] start desired="${desiredText}" attempt=${attemptNo}/${HEAR_ABOUT_MAX_ATTEMPTS} hearAbout=${hearAbout} label="${label.slice(0, 80)}"`
+        `[Auto Fill][async-typeahead] start desired="${desiredText}" attempt=${attemptNo}/${HEAR_ABOUT_MAX_ATTEMPTS} hearAbout=true label="${label.slice(0, 80)}"`
+      );
+
+      dismissOpenWorkdayMenus(element);
+      await sleep(200);
+
+      try {
+        element.scrollIntoView({ block: "center", inline: "nearest" });
+      } catch {
+        /* ignore */
+      }
+
+      const searchEl = resolveSearchEl();
+
+      // 1) Open
+      console.info("[Auto Fill][async-typeahead] open");
+      simulateClick(searchEl);
+      try {
+        searchEl.focus();
+      } catch {
+        /* ignore */
+      }
+      await sleep(150);
+
+      // 2) Wait until loading finishes (options may appear before we type)
+      console.info("[Auto Fill][async-typeahead] wait until loading finishes");
+      let optsList = await waitPromptIdle(searchEl, { timeoutMs: 5000, wantOptions: false });
+      let match = pickFrom(optsList);
+      if (match) {
+        console.info(`[Auto Fill][async-typeahead] option already visible "${match.text}" — select`);
+        simulateClick(match.el);
+        await sleep(400);
+        const ok =
+          displayLooksCommitted(searchEl, desiredText) || /linkedin/i.test(match.text);
+        dismissOpenWorkdayMenus(searchEl);
+        console.info(`[Auto Fill][async-typeahead] ${ok ? "COMMITTED" : "FAILED"} via "${match.text}"`);
+        return ok;
+      }
+
+      // 3) Type
+      typeWorkdaySearch(searchEl, want);
+      await sleep(300);
+      console.info(
+        `[Auto Fill][async-typeahead] typed "${String(searchEl.value || "").trim()}" into search`
+      );
+
+      // Options sometimes filter as you type — try before Enter.
+      optsList = collectPromptOptions(searchEl);
+      match = pickFrom(optsList);
+      if (!match) {
+        // 4) Enter (never promptSearchButton for hear-about)
+        console.info(`[Auto Fill][async-typeahead] pressing Enter for "${desiredText}"`);
+        dispatchKey(searchEl, "Enter");
+        await sleep(250);
+
+        // 5) Wait for search results
+        console.info("[Auto Fill][async-typeahead] wait after Enter");
+        const start = Date.now();
+        while (Date.now() - start < 6000 && !match) {
+          await sleep(150);
+          // Always scan options even if a busy flag flickers — do not skip picks.
+          optsList = collectPromptOptions(searchEl);
+          match = pickFrom(optsList);
+          if (match) break;
+          if (workdayPromptIsLoading(searchEl)) continue;
+        }
+      }
+
+      // 6) Select
+      if (!match) {
+        console.info(
+          `[Auto Fill][async-typeahead] no options matched "${desiredText}" (attempt ${attemptNo}); saw ${optsList.length} rows`
+        );
+        dismissOpenWorkdayMenus(searchEl);
+        return false;
+      }
+
+      console.info(`[Auto Fill][async-typeahead] clicking option "${match.text}"`);
+      simulateClick(match.el);
+      await sleep(450);
+      const ok =
+        displayLooksCommitted(searchEl, desiredText) || /linkedin/i.test(match.text);
+      console.info(
+        `[Auto Fill][async-typeahead] ${ok ? "COMMITTED" : "FAILED"} via "${match.text}" (attempt ${attemptNo})`
+      );
+      dismissOpenWorkdayMenus(searchEl);
+      return ok;
+    };
+
+    const runGenericAttempt = async (attemptNo) => {
+      console.info(
+        `[Auto Fill][async-typeahead] start desired="${desiredText}" attempt=${attemptNo}/${HEAR_ABOUT_MAX_ATTEMPTS} hearAbout=false label="${label.slice(0, 80)}"`
       );
 
       dismissOpenWorkdayMenus(element);
@@ -453,15 +593,8 @@
       } catch {
         /* ignore */
       }
-      // Prefer the real Workday Search input inside the multiselect (id may already be it).
-      let searchEl = element;
-      const root = workdayPromptRoot(element);
-      if (root) {
-        const box =
-          root.querySelector('[data-automation-id="searchBox"]') ||
-          root.querySelector('input[data-uxi-widget-type="selectinput"]');
-        if (box && isVisible(box)) searchEl = box;
-      }
+
+      const searchEl = resolveSearchEl();
       simulateClick(searchEl);
       try {
         searchEl.focus();
@@ -469,12 +602,11 @@
         /* ignore */
       }
       await sleep(120);
+      await waitPromptIdle(searchEl, { timeoutMs: 2500, wantOptions: false });
 
-      // Type into the field Search box. Hear-about: never click promptSearchButton —
-      // that opens an empty moniker panel that spins forever (entrust 20261201T202825Z).
       if (String(searchEl.value || "").trim().toLowerCase() !== want.toLowerCase()) {
         typeWorkdaySearch(searchEl, want);
-        await sleep(hearAbout || workdayPrompt ? 450 : 180);
+        await sleep(workdayPrompt ? 350 : 180);
       }
       console.info(
         `[Auto Fill][async-typeahead] typed "${String(searchEl.value || "").trim()}" into search`
@@ -482,29 +614,19 @@
 
       if (forceEnter) {
         console.info(`[Auto Fill][async-typeahead] pressing Enter for "${desiredText}" (attempt ${attemptNo})`);
-        // Phone/country prompts still benefit from the list icon; hear-about must not.
-        await pressWorkdaySearchEnter(searchEl, { clickSearchButton: !hearAbout });
-        await sleep(hearAbout || workdayPrompt ? 500 : 250);
+        await pressWorkdaySearchEnter(searchEl, { clickSearchButton: true });
+        await sleep(workdayPrompt ? 400 : 250);
       }
 
       let match = null;
-      // Wait through Workday's bouncing-dot loader (was giving up while still "searching").
-      const maxPolls = hearAbout ? 40 : workdayPrompt ? 25 : 15;
-      const pollMs = hearAbout || workdayPrompt ? 200 : 120;
+      const maxPolls = workdayPrompt ? 25 : 15;
+      const pollMs = workdayPrompt ? 160 : 120;
       for (let i = 0; i < maxPolls && !match; i++) {
         await sleep(pollMs);
-        if (workdayPromptIsLoading()) {
-          if (i % 5 === 0) {
-            console.info(`[Auto Fill][async-typeahead] still loading (poll ${i})`);
-          }
-          continue;
-        }
-        const opts = collectPromptOptions(searchEl);
-        match = pickOption(opts, desiredText, { hearAbout });
-        if (!match && hearAbout && /^linkedin$/i.test(want) && opts.length) {
-          match =
-            opts.find((o) => /linkedin/i.test(o.text) && !looksLikePhoneCodeOption(o.text)) || null;
-        }
+        const optsList = collectPromptOptions(searchEl);
+        match = pickFrom(optsList);
+        if (match) break;
+        if (workdayPromptIsLoading(searchEl)) continue;
       }
 
       if (!match) {
@@ -518,9 +640,7 @@
       console.info(`[Auto Fill][async-typeahead] clicking option "${match.text}"`);
       simulateClick(match.el);
       await sleep(450);
-
-      const ok =
-        displayLooksCommitted(searchEl, desiredText) || (hearAbout && /linkedin/i.test(match.text));
+      const ok = displayLooksCommitted(searchEl, desiredText);
       console.info(
         `[Auto Fill][async-typeahead] ${ok ? "COMMITTED" : "FAILED"} via "${match.text}" (attempt ${attemptNo})`
       );
@@ -531,14 +651,14 @@
     if (hearAbout) {
       for (let n = hearAttempt + 1; n <= HEAR_ABOUT_MAX_ATTEMPTS; n++) {
         if (element.setAttribute) element.setAttribute("data-af-hear-about-attempts", String(n));
-        if (await runOneAttempt(n)) return true;
+        if (await runHearAboutAttempt(n)) return true;
         if (displayLooksCommitted(element, desiredText)) return true;
       }
       dismissOpenWorkdayMenus(element);
       return false;
     }
 
-    return runOneAttempt(1);
+    return runGenericAttempt(1);
   }
 
   /**
@@ -591,7 +711,7 @@
   }
 
   window.__afWidgets = {
-    __version: "6",
+    __version: "7",
     fillAsyncTypeahead,
     waitForWorkdayReady,
     collectPromptOptions,
