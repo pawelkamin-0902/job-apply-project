@@ -5838,7 +5838,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         return { isStructuredCategory: true, value: value || null };
       }
     }
-    // Bee Bid–style canonical key fallback for labels STRUCTURED_PATTERNS missed
+    // Canonical key fallback for labels STRUCTURED_PATTERNS missed
     // (e.g. "street name", "what country do you currently reside").
     if (typeof canonicalFieldKey === "function" && typeof profileValueForCanonicalKey === "function") {
       const key = canonicalFieldKey(label);
@@ -6166,7 +6166,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
 
   // ---- FILL ----
   function nativeSet(element, value) {
-    // Prefer shared field-detector commit (Bee Bid–style React-safe write) for plain text.
+    // Prefer shared field-detector commit (React-safe write) for plain text.
     if (typeof commitControlValue === "function" && typeof classifyControlType === "function") {
       const ct = classifyControlType(element);
       if (ct === "input" || ct === "textarea" || ct === "quill") {
@@ -7395,7 +7395,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     return ok;
   }
 
-  // Bee Bid–style Workday multiselect display: committed value is selectedItem chip /
+  // Workday multiselect display: committed value is selectedItem chip /
   // promptSelectionLabel — never the Search input .value (sonoco 20261201T203536Z left
   // Poland (+48) chip in place while display read "" and retyped into Search).
   function workdayMultiSelectDisplay(element) {
@@ -7506,7 +7506,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       element.getAttribute("aria-expanded") === "true" &&
       element.closest &&
       element.closest('[class*="select-module_select"], [data-test-id*="country" i], [id*="q_country"]');
-    // Workday Search box .value is filter text only — Bee Bid ignores it for display.
+    // Workday Search box .value is filter text only — not the committed display.
     const isWorkdaySearchBox =
       element &&
       element.getAttribute &&
@@ -8344,7 +8344,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
   }
 
   async function fillReactSelectByClick(element, desiredText) {
-    // Bee Bid: Workday dial chrome like "1 item selected, Poland (+48)" is not a search query.
+    // Workday dial chrome like "1 item selected, Poland (+48)" is not a search query.
     desiredText = String(desiredText || "")
       .replace(/^\d+\s+items?\s+selected,?\s*/i, "")
       .trim();
@@ -12364,7 +12364,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
             continue;
           }
         }
-        // Bee Bid: pick by country name only — never "1 item selected, Poland (+48)".
+        // Pick by country name only — never "1 item selected, Poland (+48)".
         const dialDesired = String(profile.contact.country || "").trim();
         await fillReactSelectByClick(element, dialDesired);
         const nowShown = reactSelectDisplayValue(element);
@@ -14221,7 +14221,7 @@ async function fillGeneratedAnswersInPage(answers) {
     return Boolean(listbox.closest && listbox.closest(".iti, .iti--container"));
   }
 
-  // Kept in sync with runAutofillInPage — Bee Bid–style Workday selectedItem chip display.
+  // Kept in sync with runAutofillInPage — Workday selectedItem chip display.
   function workdayMultiSelectDisplay(element) {
     if (!element || !element.closest) return "";
     const root =
@@ -15081,7 +15081,7 @@ async function fillGeneratedAnswersInPage(answers) {
   }
 
   async function fillReactSelectByClick(element, desiredText) {
-    // Bee Bid: strip Workday "1 item selected, …" chrome before dial/search.
+    // Strip Workday "1 item selected, …" chrome before dial/search.
     desiredText = String(desiredText || "")
       .replace(/^\d+\s+items?\s+selected,?\s*/i, "")
       .trim();

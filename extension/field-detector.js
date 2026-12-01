@@ -2543,7 +2543,7 @@ function looksLikeLanguageProficiencyLabel(label) {
   );
 }
 
-// ---- Bee Bid–inspired detect/fill helpers (keep GPT answers elsewhere; these only classify + commit) ----
+// ---- Detect/fill helpers (keep GPT answers elsewhere; these only classify + commit) ----
 // Portal mode + canonical label keys + React-safe value commit. Used by Auto Fill / Learn so
 // detection and "write this answer into the control" stay shared and portal-aware.
 
@@ -2570,7 +2570,7 @@ function detectDomainMode() {
   return "generic";
 }
 
-// Map messy ATS labels → stable keys (Bee Bid labelKeyMappings idea). Profile fill + GPT prompts
+// Map messy ATS labels → stable keys. Profile fill + GPT prompts
 // can use the key; GPT still supplies free-text for questions that don't map.
 function canonicalFieldKey(label) {
   const t = normalizeLabel(label || "").toLowerCase();

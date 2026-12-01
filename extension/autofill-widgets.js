@@ -351,7 +351,7 @@
 
   function displayLooksCommitted(el, desiredText) {
     if (!el) return false;
-    // Bee Bid: ignore "1 item selected, …" chrome; match the chip.
+    // Ignore "1 item selected, …" chrome; match the chip.
     const wantRaw = String(desiredText || "")
       .replace(/^\d+\s+items?\s+selected,?\s*/i, "")
       .trim();
@@ -814,7 +814,7 @@
   }
 
   /**
-   * Wait until Workday questionnaire definition requests settle (Bee-style readiness).
+   * Wait until Workday questionnaire definition requests settle.
    * Uses data-af-workday-questionnaire-requests if tracker present; else short idle wait on Workday.
    */
   async function waitForWorkdayReady(timeoutMs) {
@@ -822,7 +822,7 @@
     const budget = typeof timeoutMs === "number" ? timeoutMs : 8000;
     const start = Date.now();
     const attr = "data-af-workday-questionnaire-requests";
-    // Install a lightweight tracker if Bee-style attribute isn't present yet
+    // Install a lightweight tracker if the attribute isn't present yet
     if (!document.documentElement.hasAttribute(attr) && !window.__afWorkdayTrackerInstalled) {
       window.__afWorkdayTrackerInstalled = true;
       let inflight = 0;
