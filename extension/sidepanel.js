@@ -9489,6 +9489,188 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     return m ? parseInt(m[1], 10) - 1 : null;
   }
 
+  // Profile may store "Mar 2024" / "Present" on start_date/end_date, or a combined
+  // "Mar 2024 – Present" on `dates` (resume JSON). Normalize to { start, end, isPresent }.
+  function resolveExperienceDateRange(entry) {
+    if (!entry || typeof entry !== "object") return { start: null, end: null, isPresent: false };
+    let start = entry.start_date != null ? String(entry.start_date).trim() : "";
+    let end = entry.end_date != null ? String(entry.end_date).trim() : "";
+    if ((!start || !end) && entry.dates) {
+      const parts = String(entry.dates)
+        .split(/\s*[–—]\s*|\s+-\s+|\s+to\s+/i)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      if (parts.length >= 2) {
+        start = start || parts[0];
+        end = end || parts[1];
+      } else if (parts.length === 1) {
+        start = start || parts[0];
+      }
+    }
+    const isPresent = !end || /^(present|current|now)$/i.test(end);
+    return { start: start || null, end: end || null, isPresent };
+  }
+
+  function toMonthInputValue(raw) {
+    const parsed = parseExperienceDate(raw);
+    if (!parsed || !parsed.year) return null;
+    const month = parsed.month != null ? parsed.month : 1;
+    return `${parsed.year}-${String(month).padStart(2, "0")}`;
+  }
+
+  // Dropbox jobs (and similar CMS apply forms): repeating Employment cards under
+  // #work-experience-container with #add-work-experience. Confirmed live
+  // www-dropbox-jobs-20261201T174037Z — only slot 1 existed; Job Title went to GPT,
+  // company Tom Select was invisible to detect, dates untouched, and "I currently work
+  // here" was wrongly Yes from a learned QA for every job. Fill ALL profile.experience
+  // rows (click Add until enough cards), then skip them in the generic loop via touched.
+  async function fillDropboxStyleWorkExperienceFromProfile(filledOut, touched) {
+    const exp = profile.experience || [];
+    if (!exp.length) return;
+    const container = document.getElementById("work-experience-container");
+    const addBtn = document.getElementById("add-work-experience");
+    if (!container && !addBtn && !document.getElementById("work_title_1")) return;
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    function countCards() {
+      const byId = container
+        ? container.querySelectorAll('[id^="work-experience-"]').length
+        : 0;
+      if (byId) return byId;
+      return document.querySelectorAll('input[id^="work_title_"]').length;
+    }
+
+    const needed = Math.min(exp.length, 12);
+    for (let guard = 0; guard < 16 && countCards() < needed; guard++) {
+      if (!addBtn || addBtn.disabled) break;
+      try {
+        addBtn.click();
+      } catch {
+        break;
+      }
+      await sleep(250);
+    }
+    console.info(
+      `[Auto Fill][work-exp] dropbox-style cards=${countCards()} profileJobs=${exp.length}`
+    );
+
+    async function fillCompanyField(index1, company) {
+      if (!company) return false;
+      const select = document.getElementById(`work_company_${index1}`);
+      const control =
+        document.getElementById(`work_company_${index1}-ts-control`) ||
+        (select &&
+          select.parentElement &&
+          select.parentElement.querySelector(".ts-control input, input[role='combobox']"));
+      // Tom Select API when present (Dropbox company picker).
+      const ts = select && select.tomselect;
+      if (ts && typeof ts.addOption === "function" && typeof ts.setValue === "function") {
+        try {
+          ts.addOption({ value: company, text: company });
+          ts.setValue(company, true);
+          if (select) touched.add(select);
+          if (control) touched.add(control);
+          return true;
+        } catch {
+          /* fall through */
+        }
+      }
+      if (control) {
+        control.focus();
+        await sleep(40);
+        nativeSet(control, company);
+        control.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true })
+        );
+        control.dispatchEvent(
+          new KeyboardEvent("keyup", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true })
+        );
+        await sleep(120);
+        // If still empty, try selecting an existing option / create via the hidden <select>.
+        if (select) {
+          const opt = [...select.options].find(
+            (o) => (o.value || o.textContent || "").trim().toLowerCase() === company.toLowerCase()
+          );
+          if (opt) {
+            await setSelectValue(select, opt.value || opt.textContent);
+          } else {
+            const created = document.createElement("option");
+            created.value = company;
+            created.textContent = company;
+            select.appendChild(created);
+            await setSelectValue(select, company);
+          }
+          touched.add(select);
+        }
+        touched.add(control);
+        return true;
+      }
+      if (select) {
+        const ok = await fillSingle(select, company);
+        touched.add(select);
+        return ok;
+      }
+      return false;
+    }
+
+    for (let i = 0; i < needed; i++) {
+      const index1 = i + 1;
+      const entry = exp[i];
+      if (!entry) continue;
+      const prefix = `Work Experience ${index1}`;
+      const { start, end, isPresent } = resolveExperienceDateRange(entry);
+
+      const titleInput = document.getElementById(`work_title_${index1}`);
+      if (titleInput && entry.title) {
+        await fillSingle(titleInput, entry.title);
+        touched.add(titleInput);
+        filledOut.push({ label: `${prefix} - Job Title`, value: entry.title, source: "profile" });
+      }
+
+      if (entry.company) {
+        const ok = await fillCompanyField(index1, entry.company);
+        if (ok) {
+          filledOut.push({ label: `${prefix} - Company`, value: entry.company, source: "profile" });
+        }
+      }
+
+      const currentCb = document.getElementById(`work_current_${index1}`);
+      if (currentCb) {
+        const on = Boolean(currentCb.checked);
+        if (on !== isPresent) {
+          await fillSingle(currentCb, isPresent);
+          await sleep(100);
+        }
+        touched.add(currentCb);
+        filledOut.push({
+          label: `${prefix} - I currently work here`,
+          value: isPresent ? "Yes" : "No",
+          source: "profile",
+        });
+      }
+
+      const startInput = document.getElementById(`work_startdate_${index1}`);
+      const startVal = toMonthInputValue(start);
+      if (startInput && startVal) {
+        await fillSingle(startInput, startVal);
+        touched.add(startInput);
+        filledOut.push({ label: `${prefix} - From Date`, value: startVal, source: "profile" });
+      }
+
+      const endInput = document.getElementById(`work_enddate_${index1}`);
+      if (endInput) {
+        touched.add(endInput);
+        if (!isPresent) {
+          const endVal = toMonthInputValue(end);
+          if (endVal) {
+            await fillSingle(endInput, endVal);
+            filledOut.push({ label: `${prefix} - To Date`, value: endVal, source: "profile" });
+          }
+        }
+      }
+    }
+  }
+
   // Workday Work Experience panels: update company + From/To month/year from
   // profile.experience[N], and leave Role Description bullets alone. Confirmed live on
   // intapp.wd1.myworkdayjobs.com — QA-bank matching reused one learned "Roblox"/"Engineer"/
@@ -9497,6 +9679,43 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     const exp = profile.experience || [];
     if (!exp.length) return;
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    async function countWorkdayPanels() {
+      let n = 0;
+      for (let i = 1; i <= 20; i++) {
+        if (document.getElementById(`Work-Experience-${i}-panel`)) n = i;
+        else break;
+      }
+      return n;
+    }
+
+    async function ensureWorkdayPanels(needed) {
+      for (let guard = 0; guard < 16 && (await countWorkdayPanels()) < needed; guard++) {
+        const addBtn =
+          document.querySelector(
+            'button[data-automation-id="addAnotherWorkExperience"], button[data-automation-id*="Add_Work_Experience" i], button[aria-label*="Add Work Experience" i], button[aria-label*="Add Another" i][data-automation-id*="workExperience" i]'
+          ) ||
+          [...document.querySelectorAll("button")].find((b) => {
+            const t = (b.textContent || "").replace(/\s+/g, " ").trim();
+            return (
+              /add\s+(another\s+)?(work\s+)?experience/i.test(t) ||
+              (/^add\s+another$/i.test(t) &&
+                b.closest(
+                  '[id*="Work-Experience"], [data-automation-id*="workExperience"], [data-automation-id*="Work_Experience"]'
+                ))
+            );
+          });
+        if (!addBtn) break;
+        try {
+          addBtn.click();
+        } catch {
+          break;
+        }
+        await sleep(450);
+      }
+    }
+
+    await ensureWorkdayPanels(Math.min(exp.length, 12));
 
     // Workday MM/YYYY spinbuttons ignore a plain .value write (React-controlled; help text
     // even says to use arrow keys). Confirmed live on intapp capture 20260803T170217Z: Auto
@@ -9574,14 +9793,15 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       return Boolean(el.checked);
     }
 
-    for (let i = 0; i < exp.length; i++) {
+    const needed = Math.min(exp.length, 12);
+    for (let i = 0; i < needed; i++) {
       const heading = document.getElementById(`Work-Experience-${i + 1}-panel`);
       if (!heading) continue;
       const panel = heading.closest('[role="group"]') || heading.parentElement;
       if (!panel) continue;
       const entry = exp[i];
       const prefix = `Work Experience ${i + 1}`;
-      const isPresent = !entry.end_date || /present|current/i.test(String(entry.end_date));
+      const { start, end, isPresent } = resolveExperienceDateRange(entry);
 
       const titleInput = panel.querySelector(
         '[data-automation-id="formField-jobTitle"] input, input[id*="jobTitle"], input[name="jobTitle"]'
@@ -9620,10 +9840,10 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       }
 
       const startRoot = panel.querySelector('[data-automation-id="formField-startDate"]');
-      await setDateField(startRoot, entry.start_date, `${prefix} - From`);
+      await setDateField(startRoot, start, `${prefix} - From`);
       if (!isPresent) {
         const endRoot = panel.querySelector('[data-automation-id="formField-endDate"]');
-        await setDateField(endRoot, entry.end_date, `${prefix} - To`);
+        await setDateField(endRoot, end, `${prefix} - To`);
       }
     }
   }
@@ -10511,11 +10731,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
   // is for in the first place.
   let singleKeys = new Map(singles.map(({ element }) => [element, nearestNamedControlKey(element)]));
 
-  // Workday Work Experience: company + dates from profile BEFORE the generic QA path can
-  // overwrite every slot with one learned Roblox/bullet answer. Touched nodes are skipped
-  // below so QA/generation don't fight this pass.
+  // Work Experience repeating sections: company + title + dates from profile BEFORE the
+  // generic QA/GPT path can overwrite every slot with one learned answer (or invent a lone
+  // Job Title). Touched nodes are skipped below so QA/generation don't fight this pass.
+  // Dropbox-style #add-work-experience cards AND Workday Work-Experience-N panels.
   const workExpTouched = new Set();
   if (!onlyPhoneCountry) {
+    await fillDropboxStyleWorkExperienceFromProfile(filled, workExpTouched);
     await fillWorkdayExperienceFromProfile(filled, workExpTouched);
   }
 
@@ -10922,20 +11144,37 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     if (isOptionalOptInConsent(ownLabel) || isOptionalOptInConsent(label)) {
       continue;
     }
-    const weIdx = workExperienceIndexFromLabel(label);
+    // Dropbox/Workday experience cards: resolve index from "Work Experience N" labels OR
+    // from work_title_N / work-experience-N wrappers when the visible label is bare "Job Title".
+    let weIdx = workExperienceIndexFromLabel(label);
+    if (weIdx === null) {
+      const id = `${element.id || ""} ${element.name || ""}`;
+      const idM = id.match(/\bwork_(?:title|company|current|startdate|enddate)_(\d+)\b/i);
+      if (idM) weIdx = parseInt(idM[1], 10) - 1;
+    }
+    if (weIdx === null) {
+      const card =
+        (element.closest && element.closest('[id^="work-experience-"], [data-index]')) || null;
+      if (card) {
+        const m = (card.id || "").match(/work-experience-(\d+)/i);
+        const di = card.getAttribute && card.getAttribute("data-index");
+        if (m) weIdx = parseInt(m[1], 10) - 1;
+        else if (di && /^\d+$/.test(di)) weIdx = parseInt(di, 10) - 1;
+      }
+    }
     if (weIdx !== null) {
       // Explicit request: Auto Fill must NOT touch Work Experience Role Description / bullets
       // (leave whatever Workday or the applicant already put there). Location is left alone;
       // Job Title + Company + dates come from profile.experience[N] (see
-      // fillWorkdayExperienceFromProfile above).
+      // fillWorkdayExperienceFromProfile / fillDropboxStyleWorkExperienceFromProfile above).
       if (/role\s*description|description|responsibilit|duties|achievements|bullet/i.test(ownLabel)) {
-      continue;
-    }
+        continue;
+      }
       if (/^location\b/i.test(ownLabel)) {
         continue;
       }
-      // Job Title / Company / From-To month-year that somehow weren't caught by the Workday
-      // panel walk — still prefer indexed profile experience over a one-size-fits-all QA answer.
+      // Job Title / Company / From-To month-year that somehow weren't caught by the panel walk —
+      // still prefer indexed profile experience over a one-size-fits-all QA answer / GPT.
       const entry = (profile.experience || [])[weIdx];
       if (entry && /^(job\s*title|title)\b/i.test(ownLabel) && entry.title) {
         if (await fillSingle(element, entry.title)) {
@@ -10949,17 +11188,33 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           continue;
         }
       }
-      if (entry && /\b(from|to)\b/i.test(ownLabel) && /\b(month|year)\b/i.test(ownLabel)) {
-        const isFrom = /\bfrom\b/i.test(ownLabel);
-        const dateStr = isFrom ? entry.start_date : entry.end_date;
-        if (!isFrom && (!dateStr || /present|current/i.test(String(dateStr || "")))) continue;
-        const parsed = parseExperienceDate(dateStr);
-        if (parsed) {
-          const value = /\bmonth\b/i.test(ownLabel) ? parsed.month : parsed.year;
-          if (value != null && (await fillSingle(element, String(value)))) {
-            filled.push({ label, value: String(value), source: "profile" });
+      if (entry && (/\b(from|to)\b/i.test(ownLabel) || element.type === "month")) {
+        const { start, end, isPresent } = resolveExperienceDateRange(entry);
+        const isFrom = /\bfrom\b/i.test(ownLabel) || /start/i.test(element.id || element.name || "");
+        if (!isFrom && isPresent) continue;
+        const dateStr = isFrom ? start : end;
+        if (element.type === "month") {
+          const monthVal = toMonthInputValue(dateStr);
+          if (monthVal && (await fillSingle(element, monthVal))) {
+            filled.push({ label, value: monthVal, source: "profile" });
             continue;
           }
+        } else {
+          const parsed = parseExperienceDate(dateStr);
+          if (parsed) {
+            const value = /\bmonth\b/i.test(ownLabel) ? parsed.month : parsed.year;
+            if (value != null && (await fillSingle(element, String(value)))) {
+              filled.push({ label, value: String(value), source: "profile" });
+              continue;
+            }
+          }
+        }
+      }
+      if (entry && /currently work here|current(ly)?\s+(employed|work)/i.test(ownLabel)) {
+        const { isPresent } = resolveExperienceDateRange(entry);
+        if (await fillSingle(element, isPresent)) {
+          filled.push({ label, value: isPresent ? "Yes" : "No", source: "profile" });
+          continue;
         }
       }
     }
@@ -11974,6 +12229,14 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       /\bcover(ing)?\s*letter\b/i.test(ownLabel) ||
       (typeof detectCategory === "function" &&
         (detectCategory(label) === "cover_letter" || detectCategory(ownLabel) === "cover_letter"));
+    // Work-experience repeating cards are profile-driven (title/company/dates). Never GPT
+    // invent a lone "Job Title" when the dedicated filler missed — www-dropbox-jobs-20261201T174037Z.
+    const isWorkExperienceCardField =
+      /\bwork_(?:title|company|current|startdate|enddate)_\d+\b/i.test(
+        `${element.id || ""} ${element.name || ""}`
+      ) ||
+      Boolean(element.closest && element.closest('[id^="work-experience-"], #work-experience-container')) ||
+      Boolean(element.closest && element.closest('[id^="Work-Experience-"]'));
     // Do NOT force cover letter required — Workable marks many as (Optional) /
     // aria-required=false (apply-workable-com-20261201T173229Z). Only GPT-generate when
     // the form actually requires it; optional letters stay blank unless the side-panel
@@ -11995,6 +12258,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     // A structured category with no profile value behind it (optional "Website URL" on a
     // profile with no website) is just as unanswerable — reporting it made Auto Fill look
     // stuck on a field the applicant can leave blank (jobs-ashbyhq-com-20260814T075709Z).
+    // Work-experience card fields belong to the profile-driven filler — don't GPT them and
+    // don't list them as "need your input" after that pass already ran (or missed).
+    if (isWorkExperienceCardField) {
+      continue;
+    }
     if (isFreeText && !fieldRequired && !qaAnswerUsable && (!structured.isStructuredCategory || !structuredValue)) {
       continue;
     }
