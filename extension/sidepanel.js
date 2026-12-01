@@ -8382,8 +8382,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         });
         return true;
       }
-      // Hear-about: don't fall through to type-to-filter (that was the extra spam).
-      if (hearAboutField) {
+      // false = attempted search/listbox and failed — stop (no type-to-filter spam).
+      // null = not a Search moniker — fall through to normal listbox pick (sonoco Select One).
+      if (hearAboutField && asyncOk === false) {
         comboboxTrace(element, `hear-about async failed after capped retries — stop`, {});
         return false;
       }
@@ -15052,7 +15053,8 @@ async function fillGeneratedAnswersInPage(answers) {
         force: hearAboutField,
       });
       if (asyncOk === true) return true;
-      if (hearAboutField) return false;
+      // false = failed attempt; null = not Search moniker → fall through to listbox pick.
+      if (hearAboutField && asyncOk === false) return false;
     }
     if (element.closest && element.closest(".select-shell") && fillGreenhouseViaReactFiber(element, desiredText)) {
       await dismissOpenGreenhouseComboboxes(element);

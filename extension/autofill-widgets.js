@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  if (window.__afWidgets && window.__afWidgets.__version === "7") return;
+  if (window.__afWidgets && window.__afWidgets.__version === "8") return;
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
@@ -45,6 +45,125 @@
       if (/search|type|select/i.test(ph)) return true;
     }
     return false;
+  }
+
+  /** Sonoco-style static listbox button — NOT the Search/typeahead moniker. */
+  function looksLikeWorkdayListboxButton(el) {
+    if (!el || el.tagName !== "BUTTON") return false;
+    const popup = el.getAttribute("aria-haspopup") || "";
+    if (popup !== "listbox" && popup !== "true") return false;
+    if (el.getAttribute("data-automation-id") === "searchBox") return false;
+    if (looksLikeWorkdayPrompt(el)) return false;
+    return true;
+  }
+
+  function collectListboxOptions(anchor) {
+    const ids = new Set();
+    if (anchor && anchor.getAttribute) {
+      for (const attr of ["aria-controls", "aria-owns"]) {
+        for (const id of String(anchor.getAttribute(attr) || "").split(/\s+/)) {
+          if (id) ids.add(id);
+        }
+      }
+    }
+    const nodes = [];
+    for (const id of ids) {
+      const box = document.getElementById(id);
+      if (box) nodes.push(...box.querySelectorAll('[role="option"]'));
+    }
+    if (!nodes.length) {
+      nodes.push(
+        ...document.querySelectorAll('[role="listbox"][aria-expanded="true"] [role="option"], [role="listbox"] [role="option"]')
+      );
+      // Open Workday listboxes often render at document end without aria-expanded on the ul.
+      if (!nodes.length) {
+        for (const box of document.querySelectorAll('[role="listbox"]')) {
+          if (isVisible(box)) nodes.push(...box.querySelectorAll('[role="option"]'));
+        }
+      }
+    }
+    const seen = new Set();
+    const out = [];
+    for (const n of nodes) {
+      if (!isVisible(n) || seen.has(n)) continue;
+      if (n.getAttribute("aria-disabled") === "true") continue;
+      const text = cleaned(n);
+      if (!text || /^select one$/i.test(text) || isGenericPlaceholderText(text)) continue;
+      seen.add(n);
+      out.push({ el: n, text });
+    }
+    return out;
+  }
+
+  function isGenericPlaceholderText(t) {
+    return /^(select one|choose|select|please select)\b/i.test(String(t || "").trim());
+  }
+
+  function pickHearAboutListboxOption(options, desiredText) {
+    const want = String(desiredText || "").trim();
+    let match = pickOption(options, want, { hearAbout: true });
+    if (match) return match;
+    // Sonoco 20261201T203403Z: no LinkedIn — use job-board / web source.
+    if (/^linkedin$/i.test(want) || !want) {
+      const prefs = [
+        /linkedin/i,
+        /website\s*\/\s*job board/i,
+        /\bjob board\b/i,
+        /\bcompany website\b/i,
+        /\bwebsite\b/i,
+        /\bonline\b/i,
+      ];
+      for (const re of prefs) {
+        match = options.find((o) => re.test(o.text));
+        if (match) return match;
+      }
+    }
+    return null;
+  }
+
+  async function fillWorkdayListboxHearAbout(element, desiredText) {
+    console.info(
+      `[Auto Fill][listbox-hear] open static listbox for "${desiredText}"`
+    );
+    try {
+      element.scrollIntoView({ block: "center", inline: "nearest" });
+    } catch {
+      /* ignore */
+    }
+    const expanded = element.getAttribute("aria-expanded") === "true";
+    if (!expanded) {
+      simulateClick(element);
+      await sleep(200);
+    }
+    let opts = [];
+    const start = Date.now();
+    while (Date.now() - start < 4000) {
+      opts = collectListboxOptions(element);
+      if (opts.length) break;
+      await sleep(120);
+    }
+    console.info(
+      `[Auto Fill][listbox-hear] options=${opts.length} [${opts
+        .slice(0, 8)
+        .map((o) => o.text)
+        .join(" | ")}]`
+    );
+    const match = pickHearAboutListboxOption(opts, desiredText);
+    if (!match) {
+      console.info(`[Auto Fill][listbox-hear] no suitable option for "${desiredText}"`);
+      dispatchKey(element, "Escape");
+      return false;
+    }
+    console.info(`[Auto Fill][listbox-hear] clicking "${match.text}"`);
+    simulateClick(match.el);
+    await sleep(300);
+    const display = cleaned(element) || String(element.textContent || "").trim();
+    const ok =
+      /linkedin/i.test(match.text) ||
+      /website|job board|online/i.test(match.text) ||
+      (display && !isGenericPlaceholderText(display));
+    console.info(`[Auto Fill][listbox-hear] ${ok ? "COMMITTED" : "FAILED"} via "${match.text}" display="${display}"`);
+    return ok;
   }
 
   function fieldLabelNear(el) {
@@ -435,8 +554,9 @@
 
   /**
    * Hear-about / Workday source:
-   *   1) open  2) wait until loading finishes  3) type  4) Enter  5) wait  6) select
-   * Never click promptSearchButton for hear-about (empty Expanded spinner).
+   *   Search moniker: open → wait load → type → Enter → wait → select
+   *   Static listbox (sonoco): open → wait options → click LinkedIn or Website/Job Board
+   * Never click promptSearchButton for hear-about search (empty Expanded spinner).
    * Cap 2 attempts if still empty.
    */
   async function fillAsyncTypeahead(element, desiredText, opts) {
@@ -444,10 +564,24 @@
     const forceEnter = options.pressEnter !== false;
     const label = fieldLabelNear(element);
     const hearAbout = isHearAboutLabel(label) || Boolean(options.force && /linkedin/i.test(String(desiredText || "")));
-    const workdayPrompt = looksLikeWorkdayPrompt(element) || (isWorkdayHost() && hearAbout);
-    const wantAsync = workdayPrompt || hearAbout || Boolean(options.force);
+    // Sonoco 20261201T203403Z: button Select One listbox — do NOT use Search/type/Enter path.
+    if (hearAbout && looksLikeWorkdayListboxButton(element)) {
+      return fillWorkdayListboxHearAbout(element, desiredText || "LinkedIn");
+    }
+    const workdayPrompt = looksLikeWorkdayPrompt(element) || (isWorkdayHost() && hearAbout && !looksLikeWorkdayListboxButton(element));
+    const wantAsync =
+      workdayPrompt ||
+      (hearAbout && looksLikeWorkdayPrompt(element)) ||
+      Boolean(options.force && looksLikeWorkdayPrompt(element));
 
-    if (!element || !desiredText || !wantAsync) return null;
+    if (!element || !desiredText || !wantAsync) {
+      // Hear-about listbox already handled; other hear-about without prompt → let combobox path run.
+      if (hearAbout && !looksLikeWorkdayPrompt(element) && !looksLikeWorkdayListboxButton(element)) {
+        return null;
+      }
+      if (!wantAsync) return null;
+      return null;
+    }
 
     if (displayLooksCommitted(element, desiredText)) {
       console.info(`[Auto Fill][async-typeahead] already committed for "${desiredText}"`);
@@ -711,11 +845,12 @@
   }
 
   window.__afWidgets = {
-    __version: "7",
+    __version: "8",
     fillAsyncTypeahead,
     waitForWorkdayReady,
     collectPromptOptions,
     looksLikeWorkdayPrompt,
+    looksLikeWorkdayListboxButton,
     dismissOpenWorkdayMenus,
   };
 })();
