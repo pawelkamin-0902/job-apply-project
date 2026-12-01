@@ -347,10 +347,32 @@ class SampleFrameCapture(BaseModel):
 class SaveSampleRequest(BaseModel):
     page_url: str
     frames: list[SampleFrameCapture]
+    # Optional gpt-auto run log from the job tab's side panel (ChatGPT lifecycle).
+    gpt_run_log: str | None = None
 
 
 class SaveSampleResponse(BaseModel):
     ok: bool
+    saved: list[str]
+
+
+class GptRunHtmlSnapshot(BaseModel):
+    phase: str
+    html: str
+    url: str | None = None
+
+
+class GptRunLogRequest(BaseModel):
+    company: str
+    job_url: str | None = None
+    expect_kind: str = "resume"
+    log_text: str
+    html_snapshots: list[GptRunHtmlSnapshot] = []
+
+
+class GptRunLogResponse(BaseModel):
+    ok: bool
+    saved_dir: str
     saved: list[str]
 
 

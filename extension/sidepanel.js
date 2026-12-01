@@ -486,9 +486,198 @@ async function reclaimPendingPanelFields() {
   }
 }
 
+// gpt-auto lifecycle log — kept on the JOB tab's side panel (myTabId), not the transient
+// chatgpt.com tab. Flushed to the company save folder + included in Save Sample.
+const GPT_RUN_LOG_STORAGE_PREFIX = "gptRunLog:";
+const GPT_RUN_HTML_MAX = 900000;
+let activeGptRunLog = null; // { ownerTabId, expectKind, startedAt, lines: string[], snapshots: [] }
+
+function gptRunLogStorageKey(ownerTabId) {
+  return `${GPT_RUN_LOG_STORAGE_PREFIX}${ownerTabId == null ? "none" : ownerTabId}`;
+}
+
+function clipForGptLog(text, max) {
+  const s = String(text == null ? "" : text);
+  const n = typeof max === "number" ? max : 4000;
+  if (s.length <= n) return s;
+  return `${s.slice(0, n)}\n…[truncated ${s.length - n} chars]`;
+}
+
+function startGptRunLog(expectKind, prompt) {
+  activeGptRunLog = {
+    ownerTabId: myTabId,
+    expectKind: expectKind || "resume",
+    startedAt: new Date().toISOString(),
+    lines: [],
+    snapshots: [],
+  };
+  appendGptRunLog(
+    `START expect=${expectKind} ownerTabId=${myTabId} promptChars=${String(prompt || "").length}`
+  );
+  appendGptRunLog(`PROMPT_HEAD:\n${clipForGptLog(prompt, 6000)}`);
+  return activeGptRunLog;
+}
+
+function appendGptRunLog(message, detail) {
+  if (!activeGptRunLog) return;
+  const ts = new Date().toISOString();
+  let line = `${ts} ${message}`;
+  if (detail != null && detail !== "") {
+    try {
+      line +=
+        typeof detail === "string"
+          ? `\n${clipForGptLog(detail, 8000)}`
+          : `\n${clipForGptLog(JSON.stringify(detail), 8000)}`;
+    } catch {
+      line += `\n${clipForGptLog(String(detail), 4000)}`;
+    }
+  }
+  activeGptRunLog.lines.push(line);
+  if (activeGptRunLog.lines.length > 4000) {
+    activeGptRunLog.lines.splice(0, activeGptRunLog.lines.length - 4000);
+  }
+}
+
+async function snapshotGptTabHtml(tabId, phase) {
+  if (!activeGptRunLog || tabId == null) return;
+  try {
+    const [inj] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => ({
+        url: location.href || "",
+        title: document.title || "",
+        readyState: document.readyState || "",
+        bodyLen: ((document.body && document.body.innerText) || "").length,
+        html: document.documentElement ? document.documentElement.outerHTML : "",
+      }),
+    });
+    const r = inj && inj.result;
+    if (!r) {
+      appendGptRunLog(`HTML_SNAPSHOT ${phase} FAILED empty inject`);
+      return;
+    }
+    let html = String(r.html || "");
+    if (html.length > GPT_RUN_HTML_MAX) {
+      html = `${html.slice(0, GPT_RUN_HTML_MAX)}\n<!-- truncated -->\n`;
+    }
+    activeGptRunLog.snapshots.push({
+      phase: String(phase || "snap"),
+      url: r.url || "",
+      html,
+    });
+    // Keep at most 5 HTML dumps per run (ready / after-send / capture / fail / close).
+    if (activeGptRunLog.snapshots.length > 5) {
+      activeGptRunLog.snapshots.splice(0, activeGptRunLog.snapshots.length - 5);
+    }
+    appendGptRunLog(`HTML_SNAPSHOT ${phase}`, {
+      url: r.url,
+      title: r.title,
+      readyState: r.readyState,
+      bodyLen: r.bodyLen,
+      htmlChars: html.length,
+    });
+  } catch (err) {
+    appendGptRunLog(`HTML_SNAPSHOT ${phase} FAILED`, err && err.message ? err.message : err);
+  }
+}
+
+function formatGptRunLogText(log) {
+  if (!log) return "";
+  return [
+    `ownerTabId=${log.ownerTabId}`,
+    `expectKind=${log.expectKind}`,
+    `startedAt=${log.startedAt}`,
+    `endedAt=${log.endedAt || ""}`,
+    "",
+    ...log.lines,
+  ].join("\n");
+}
+
+async function persistGptRunLogLocal(log) {
+  if (!log) return;
+  const key = gptRunLogStorageKey(log.ownerTabId);
+  const entry = {
+    ownerTabId: log.ownerTabId,
+    expectKind: log.expectKind,
+    startedAt: log.startedAt,
+    endedAt: log.endedAt,
+    text: formatGptRunLogText(log),
+    ts: Date.now(),
+  };
+  try {
+    await chrome.storage.session.set({ [key]: entry });
+  } catch {
+    try {
+      await chrome.storage.local.set({ [key]: entry });
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function getStoredGptRunLogText(ownerTabId) {
+  const key = gptRunLogStorageKey(ownerTabId);
+  try {
+    const bag = await chrome.storage.session.get(key);
+    if (bag && bag[key] && bag[key].text) return bag[key].text;
+  } catch {
+    /* ignore */
+  }
+  try {
+    const bag = await chrome.storage.local.get(key);
+    if (bag && bag[key] && bag[key].text) return bag[key].text;
+  } catch {
+    /* ignore */
+  }
+  return "";
+}
+
+async function flushGptRunLogToDisk(log, { company, jobUrl } = {}) {
+  if (!log) return null;
+  log.endedAt = new Date().toISOString();
+  await persistGptRunLogLocal(log);
+  const companyName =
+    (company && String(company).trim()) ||
+    (el("company") && el("company").value.trim()) ||
+    "unknown-company";
+  try {
+    const result = await apiFetch("/gpt-run-log", {
+      method: "POST",
+      body: JSON.stringify({
+        company: companyName,
+        job_url: jobUrl || (el("jobUrl") && el("jobUrl").value.trim()) || null,
+        expect_kind: log.expectKind,
+        log_text: formatGptRunLogText(log),
+        html_snapshots: (log.snapshots || []).map((s) => ({
+          phase: s.phase,
+          url: s.url || null,
+          html: s.html || "",
+        })),
+      }),
+    });
+    appendGptRunLog(`FLUSH_OK saved_dir=${result && result.saved_dir} files=${JSON.stringify((result && result.saved) || [])}`);
+    await persistGptRunLogLocal(log);
+    if (result && result.saved_dir) {
+      lastSavedDir = result.saved_dir;
+      lastSavedDirCompany = companyName;
+    }
+    return result;
+  } catch (err) {
+    appendGptRunLog(`FLUSH_FAILED`, err && err.message ? err.message : err);
+    await persistGptRunLogLocal(log);
+    return null;
+  }
+}
+
 // expectKind: "resume" | "answers" | "cover". Shared lifecycle for every gpt-auto caller.
 async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, expectKind = "resume") {
+  startGptRunLog(expectKind, prompt);
   const notify = (msg) => {
+    try {
+      appendGptRunLog(msg);
+    } catch {
+      /* ignore */
+    }
     try {
       if (onProgress) onProgress(msg);
     } catch {
@@ -568,11 +757,12 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
   }
 
   async function activateGptBriefly() {
+    appendGptRunLog(`FOCUS_WAKE chatgpt tab ${tab.id}`);
     await snapshotFocusReturn();
     try {
       await chrome.tabs.update(tab.id, { active: true });
-    } catch {
-      /* ignore */
+    } catch (err) {
+      appendGptRunLog(`FOCUS_WAKE failed`, err && err.message ? err.message : err);
     }
   }
 
@@ -600,6 +790,9 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
       notify(`${label}: delete skipped (${err && err.message ? err.message : err}) — still closing`);
     }
   }
+
+  let gptRunOutcome = "unknown";
+  let gptRunError = null;
   try {
     try {
       await chrome.tabs.update(tab.id, { autoDiscardable: false });
@@ -618,6 +811,9 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
       }
       function onUpdated(tabId, info) {
         if (tabId === tab.id && info.status === "complete") finish();
+        if (tabId === tab.id && info.url) {
+          appendGptRunLog(`TAB_URL ${info.url}`);
+        }
       }
       chrome.tabs.onUpdated.addListener(onUpdated);
       chrome.tabs
@@ -629,6 +825,7 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
       const timer = setTimeout(finish, 20000);
     });
     notify("document complete — waiting for ChatGPT UI to be ready (not typing yet)...");
+    await snapshotGptTabHtml(tab.id, "doc-complete");
 
     // document.complete is NOT "ChatGPT ready". The SPA can still be mounting; typing into a
     // half-loaded / blank page hangs on "typing prompt". Wait until composer is real + stable.
@@ -638,6 +835,7 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
       let ready = false;
       let blankStreak = 0;
       let wokeOnce = false;
+      let lastReadyNotify = "";
       while (Date.now() < readyDeadline) {
         try {
           const [inj] = await chrome.scripting.executeScript({
@@ -659,29 +857,42 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
             await activateGptBriefly();
             await new Promise((resolve) => setTimeout(resolve, 1500));
             await leaveChatGptIfFocused();
+            appendGptRunLog("FOCUS_LEAVE after blank-page wake");
+            await snapshotGptTabHtml(tab.id, "blank-wake");
             blankStreak = 0;
           }
-          notify(
-            `waiting for ChatGPT ready... ${JSON.stringify({
-              composer: Boolean(lastProbe && lastProbe.composer),
-              stable: Boolean(lastProbe && lastProbe.stable),
-              login: Boolean(lastProbe && lastProbe.looksLikeLogin),
-              blank: Boolean(lastProbe && lastProbe.blankPage),
-              reason: (lastProbe && lastProbe.reason) || "?",
-              bodyLen: lastProbe && lastProbe.bodyLen,
-            })}`
-          );
+          const readyLine = JSON.stringify({
+            composer: Boolean(lastProbe && lastProbe.composer),
+            stable: Boolean(lastProbe && lastProbe.stable),
+            login: Boolean(lastProbe && lastProbe.looksLikeLogin),
+            blank: Boolean(lastProbe && lastProbe.blankPage),
+            reason: (lastProbe && lastProbe.reason) || "?",
+            bodyLen: lastProbe && lastProbe.bodyLen,
+          });
+          // UI progress every tick; log only when the probe summary changes (avoid 180 identical lines).
+          try {
+            if (onProgress) onProgress(`waiting for ChatGPT ready... ${readyLine}`);
+          } catch {
+            /* ignore */
+          }
+          if (readyLine !== lastReadyNotify) {
+            appendGptRunLog(`waiting for ChatGPT ready... ${readyLine}`);
+            lastReadyNotify = readyLine;
+          }
         } catch (err) {
           notify(`ready probe threw: ${err && err.message ? err.message : err}`);
         }
         await new Promise((resolve) => setTimeout(resolve, 500));
       }
       if (!ready) {
+        await snapshotGptTabHtml(tab.id, "not-ready");
+        gptRunOutcome = "not-ready";
         throw new Error(
           `ChatGPT UI did not become ready in time (${JSON.stringify(lastProbe || null)}). Try again when chatgpt.com is fully loaded / logged in.`
         );
       }
       notify(`ChatGPT UI ready: ${JSON.stringify(lastProbe)}`);
+      await snapshotGptTabHtml(tab.id, "ui-ready");
     }
 
     notify("phase1: typing prompt (ChatGPT already ready)...");
@@ -701,7 +912,19 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
       notify(`phase1 executeScript threw: ${err && err.message ? err.message : err}`);
     }
     notify(`phase1 prepare: ${JSON.stringify(sendResult || null)}`);
+    if (sendResult) {
+      appendGptRunLog("COMPOSER_AFTER_PASTE", {
+        composerChars: sendResult.composerChars,
+        promptChars: String(prompt || "").length,
+        submitted: sendResult.submitted,
+        generating: sendResult.generating,
+        href: sendResult.href,
+        error: sendResult.error || null,
+      });
+    }
     if (!sendResult || !sendResult.ok) {
+      await snapshotGptTabHtml(tab.id, "send-failed");
+      gptRunOutcome = "send-failed";
       throw new Error(
         (sendResult && sendResult.error) ||
           "Could not send the prompt to ChatGPT (tab may not be logged in, or the page layout changed)."
@@ -716,6 +939,7 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
       notify(`phase1: trusted Send click -> ${clicked ? "ok" : "failed"}`);
       await new Promise((resolve) => setTimeout(resolve, 450));
       await leaveChatGptIfFocused();
+      appendGptRunLog("FOCUS_LEAVE after trusted Send");
       try {
         const [verifyInj] = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
@@ -730,10 +954,13 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
       }
     }
     if (!submitted) {
+      await snapshotGptTabHtml(tab.id, "not-submitted");
+      gptRunOutcome = "not-submitted";
       throw new Error(
         "Typed the prompt but ChatGPT did not start generating — Send may need a manual click (reload the extension after updating)."
       );
     }
+    await snapshotGptTabHtml(tab.id, "after-send");
 
     notify(`phase2: polling for ${wantAnswers ? "answers" : wantCover ? "cover letter" : "resume"}...`);
     let text = "";
@@ -785,6 +1012,8 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
         if (wantCover && !pollResult.stableComplete && pollIndex < 12) continue;
         text = pollResult.text;
         notify(`phase2: ${expectKind} captured (${text.length} chars, via=${pollResult.via})`);
+        appendGptRunLog(`REPLY_HEAD (${text.length} chars):\n${clipForGptLog(text, 8000)}`);
+        await snapshotGptTabHtml(tab.id, "captured");
         break;
       }
       // Resume/answers: ChatGPT sometimes refuses in prose ("I can tailor… but I can't invent…")
@@ -797,6 +1026,9 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
           /"(?:basics|experience|education|answers|work|skills)"\s*:/i.test(reply);
         if (!pollResult.isRealResume && !pollResult.isRealAnswers && !looksLikeJson) {
           notify(`phase2: non-JSON reply settled (${reply.length} chars) — closing GPT tab`);
+          appendGptRunLog(`NON_JSON_REPLY (${reply.length} chars):\n${clipForGptLog(reply, 8000)}`);
+          await snapshotGptTabHtml(tab.id, "non-json");
+          gptRunOutcome = "non-json";
           await deleteConversationBestEffort("phase3 (non-json reply)");
           throw new Error(
             `ChatGPT replied with text instead of ${expectKind} JSON (e.g. a refusal). GPT tab closed. First words: ${reply.slice(0, 180)}`
@@ -805,6 +1037,8 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
       }
     }
     if (!text) {
+      await snapshotGptTabHtml(tab.id, "no-response");
+      gptRunOutcome = "no-response";
       await deleteConversationBestEffort("phase3 (on failure)");
       throw new Error(
         "No response came back from the ChatGPT tab. Generation may have finished in the UI, but the extension could not read the assistant message."
@@ -812,8 +1046,13 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
     }
 
     await deleteConversationBestEffort("phase3");
-
+    gptRunOutcome = "ok";
     return text;
+  } catch (err) {
+    gptRunError = err && err.message ? err.message : String(err);
+    if (gptRunOutcome === "unknown") gptRunOutcome = "error";
+    appendGptRunLog(`ERROR outcome=${gptRunOutcome}`, gptRunError);
+    throw err;
   } finally {
     // Always close the automation tab (resume / answers / cover), even if delete timed out,
     // the reply wasn't JSON, or the user is focused on ChatGPT.
@@ -830,6 +1069,16 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
       } catch {
         /* Tab may already be closed */
       }
+    }
+    appendGptRunLog(`END outcome=${gptRunOutcome}`);
+    // Persist on the job tab's company folder (and session storage for Save Sample).
+    try {
+      await flushGptRunLogToDisk(activeGptRunLog, {
+        company: (el("company") && el("company").value.trim()) || "unknown-company",
+        jobUrl: (el("jobUrl") && el("jobUrl").value.trim()) || null,
+      });
+    } catch {
+      /* never let logging break the caller */
     }
   }
 }
@@ -17500,6 +17749,10 @@ el("saveSampleBtn").addEventListener("click", async () => {
       resultEl.textContent = "Nothing captured — this page may block script injection.";
       return;
     }
+    const gptRunLogText =
+      (activeGptRunLog && formatGptRunLogText(activeGptRunLog)) ||
+      (await getStoredGptRunLogText(myTabId)) ||
+      "";
     const body = {
       page_url: tab.url || "",
       frames: valid.map((i) => ({
@@ -17509,11 +17762,15 @@ el("saveSampleBtn").addEventListener("click", async () => {
         fields: i.result.fields,
         console_log: consoleLogForFrame(tab.id, i.frameId, i.result.console_log),
       })),
+      gpt_run_log: gptRunLogText || null,
     };
     const data = await apiFetch("/save-sample", { method: "POST", body: JSON.stringify(body) });
     const hasLog = valid.some((i) => consoleLogForFrame(tab.id, i.frameId, i.result.console_log).trim());
+    const hasGpt = Boolean(gptRunLogText && gptRunLogText.trim());
     resultEl.textContent = `Saved ${data.saved.length} file(s): ${data.saved.join(", ")}${
-      hasLog ? " (includes console.log)" : ""
+      hasLog || hasGpt
+        ? ` (includes${hasLog ? " console.log" : ""}${hasLog && hasGpt ? " +" : ""}${hasGpt ? " gpt-run.log" : ""})`
+        : ""
     }`;
   } catch (err) {
     resultEl.textContent = `Save Sample failed: ${err.message}`;

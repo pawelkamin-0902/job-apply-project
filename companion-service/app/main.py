@@ -45,6 +45,8 @@ from app.schemas import (
     ChatGptPromptResponse,
     CoverLetterGenerateRequest,
     CoverLetterGenerateResponse,
+    GptRunLogRequest,
+    GptRunLogResponse,
     CreatePersonRequest,
     GenerateRequest,
     GenerateResponse,
@@ -917,12 +919,54 @@ async def save_sample(body: SaveSampleRequest) -> SaveSampleResponse:
         meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
         saved.append(html_path.name)
 
+    if body.gpt_run_log and body.gpt_run_log.strip():
+        merged_console.append(f"=== gpt-auto run log (job tab) ===\n{body.gpt_run_log.strip()}")
+        gpt_path = CAPTURED_SAMPLES_DIR / f"{slug}-{timestamp}.gpt-run.log"
+        gpt_path.write_text(body.gpt_run_log.strip() + "\n", encoding="utf-8")
+        saved.append(gpt_path.name)
+
     if merged_console:
         log_path = CAPTURED_SAMPLES_DIR / f"{slug}-{timestamp}.console.log"
         log_path.write_text("\n\n".join(merged_console) + "\n", encoding="utf-8")
         saved.append(log_path.name)
 
     return SaveSampleResponse(ok=True, saved=saved)
+
+
+@app.post("/gpt-run-log", response_model=GptRunLogResponse, dependencies=[Depends(verify_token)])
+async def gpt_run_log(
+    body: GptRunLogRequest, active_person: str = Depends(get_active_person)
+) -> GptRunLogResponse:
+    """Persist a gpt-auto lifecycle log (and optional chatgpt.com HTML snapshots) into the
+    job's company save folder — owned by the originating job tab, not the transient GPT tab."""
+    settings = store.get_settings()
+    save_dir = compute_save_dir(settings.apply_root_dir, active_person, body.company)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    kind = re.sub(r"[^a-z0-9]+", "-", (body.expect_kind or "resume").lower()).strip("-") or "resume"
+    saved: list[str] = []
+
+    header = (
+        f"expect_kind={body.expect_kind}\n"
+        f"job_url={body.job_url or ''}\n"
+        f"captured_at={timestamp}\n\n"
+    )
+    log_path = save_dir / f"GptRun-{kind}-{timestamp}.log"
+    log_path.write_text(header + (body.log_text or ""), encoding="utf-8")
+    saved.append(log_path.name)
+
+    for i, snap in enumerate(body.html_snapshots or []):
+        phase = re.sub(r"[^a-z0-9]+", "-", (snap.phase or f"snap{i}").lower()).strip("-") or f"snap{i}"
+        html = snap.html or ""
+        # Cap huge SPA dumps so one bad snapshot can't fill the disk.
+        if len(html) > 1_500_000:
+            html = html[:1_500_000] + "\n<!-- truncated -->\n"
+        html_path = save_dir / f"GptRun-{kind}-{timestamp}-{phase}.html"
+        meta = f"<!-- phase={snap.phase} url={snap.url or ''} -->\n"
+        html_path.write_text(meta + html, encoding="utf-8")
+        saved.append(html_path.name)
+
+    return GptRunLogResponse(ok=True, saved_dir=str(save_dir), saved=saved)
 
 
 @app.post("/portal-log", response_model=PortalLogResponse, dependencies=[Depends(verify_token)])
