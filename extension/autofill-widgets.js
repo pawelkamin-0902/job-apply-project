@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  if (window.__afWidgets && window.__afWidgets.__version === "3") return;
+  if (window.__afWidgets && window.__afWidgets.__version === "4") return;
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
@@ -290,27 +290,11 @@
     }
   }
 
-  async function pressWorkdaySearchEnter(element) {
-    // 1) Real Enter on the search input (enterkeyhint=search).
+  async function pressWorkdaySearchEnter(element, { clickSearchButton = true } = {}) {
+    // Single Enter on the search input (enterkeyhint=search). Do not spam keydown+keypress+
+    // keyup twice — paloalto 20261201T202409Z typed/searched LinkedIn many times.
     dispatchKey(element, "Enter");
-    await sleep(80);
-    // Some Workday builds listen on keydown only with keyCode.
-    try {
-      element.dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: "Enter",
-          code: "Enter",
-          keyCode: 13,
-          which: 13,
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-        })
-      );
-    } catch {
-      /* ignore */
-    }
-    // 2) Click the magnifying-glass promptSearchButton when present.
+    if (!clickSearchButton) return;
     const root = workdayPromptRoot(element) || (element.closest && element.closest("div")) || document;
     const searchBtn =
       (root.querySelector &&
@@ -326,7 +310,7 @@
   }
 
   /**
-   * Async typeahead: type → Enter (trigger network) → wait for options → click match.
+   * Async typeahead: type ONCE → Enter ONCE → wait for options → click first match.
    * Returns true if committed, false if attempted and failed, null if not applicable (caller continues).
    */
   async function fillAsyncTypeahead(element, desiredText, opts) {
@@ -348,13 +332,19 @@
       return true;
     }
 
+    // Hear-about: only one attempt per field per page lifetime (caller may also set this).
+    if (hearAbout && element.getAttribute && element.getAttribute("data-af-hear-about-typed") === "1") {
+      console.info(`[Auto Fill][async-typeahead] skip — LinkedIn already typed once`);
+      return displayLooksCommitted(element, desiredText);
+    }
+
     console.info(
       `[Auto Fill][async-typeahead] start desired="${desiredText}" hearAbout=${hearAbout} workdayPrompt=${workdayPrompt} label="${label.slice(0, 80)}"`
     );
 
     // Close other Workday menus first so we don't click Poland (+48) from phone code.
     dismissOpenWorkdayMenus(element);
-    await sleep(120);
+    await sleep(100);
 
     try {
       element.scrollIntoView({ block: "center", inline: "nearest" });
@@ -367,32 +357,39 @@
     } catch {
       /* ignore */
     }
-    await sleep(120);
+    await sleep(100);
 
-    // Clear prior filter text
-    nativeSet(element, "");
-    await sleep(80);
-    nativeSet(element, String(desiredText).trim());
-    await sleep(workdayPrompt || hearAbout ? 400 : 200);
+    const want = String(desiredText).trim();
+    // Type ONCE — if the box already shows the query, do not clear/retype
+    // (paloaltonetworks 20261201T202409Z: LinkedIn written ~7 times).
+    if (String(element.value || "").trim().toLowerCase() !== want.toLowerCase()) {
+      nativeSet(element, "");
+      await sleep(40);
+      nativeSet(element, want);
+      await sleep(hearAbout || workdayPrompt ? 350 : 180);
+    }
+    if (hearAbout && element.setAttribute) element.setAttribute("data-af-hear-about-typed", "1");
 
     if (forceEnter) {
-      console.info(`[Auto Fill][async-typeahead] pressing Enter for "${desiredText}"`);
-      await pressWorkdaySearchEnter(element);
-      await sleep(workdayPrompt || hearAbout ? 550 : 250);
+      console.info(`[Auto Fill][async-typeahead] pressing Enter once for "${desiredText}"`);
+      await pressWorkdaySearchEnter(element, { clickSearchButton: true });
+      await sleep(hearAbout || workdayPrompt ? 600 : 250);
     }
 
     let match = null;
-    const maxPolls = workdayPrompt || hearAbout ? 30 : 15;
-    const pollMs = workdayPrompt || hearAbout ? 180 : 120;
+    // Hear-about: short poll, NO re-type / NO re-Enter.
+    const maxPolls = hearAbout ? 12 : workdayPrompt ? 20 : 15;
+    const pollMs = hearAbout || workdayPrompt ? 160 : 120;
     for (let i = 0; i < maxPolls && !match; i++) {
       await sleep(pollMs);
-      match = pickOption(collectPromptOptions(element), desiredText, { hearAbout });
-      if (!match && (i === 4 || i === 10) && forceEnter) {
-        console.info(`[Auto Fill][async-typeahead] re-press Enter (poll ${i})`);
-        await pressWorkdaySearchEnter(element);
-      }
-      if (!match && i === 5) {
-        element.dispatchEvent(new Event("input", { bubbles: true }));
+      const opts = collectPromptOptions(element);
+      match = pickOption(opts, desiredText, { hearAbout });
+      // After LinkedIn search, also accept the first non-phone prompt row (user: click first).
+      if (!match && hearAbout && /^linkedin$/i.test(want) && opts.length) {
+        match =
+          opts.find((o) => /linkedin/i.test(o.text) && !looksLikePhoneCodeOption(o.text)) ||
+          opts.find((o) => o.text && !looksLikePhoneCodeOption(o.text)) ||
+          null;
       }
     }
 
@@ -406,18 +403,9 @@
     simulateClick(match.el);
     await sleep(400);
 
-    if (displayLooksCommitted(element, desiredText) || (hearAbout && /linkedin/i.test(match.text))) {
-      console.info(`[Auto Fill][async-typeahead] COMMITTED via "${match.text}"`);
-      dismissOpenWorkdayMenus(element);
-      return true;
-    }
-
-    // One retry click
-    simulateClick(match.el);
-    await sleep(300);
     const ok =
       displayLooksCommitted(element, desiredText) || (hearAbout && /linkedin/i.test(match.text));
-    console.info(`[Auto Fill][async-typeahead] ${ok ? "COMMITTED" : "FAILED"} after retry`);
+    console.info(`[Auto Fill][async-typeahead] ${ok ? "COMMITTED" : "FAILED"} via "${match.text}"`);
     dismissOpenWorkdayMenus(element);
     return ok;
   }
@@ -472,7 +460,7 @@
   }
 
   window.__afWidgets = {
-    __version: "3",
+    __version: "4",
     fillAsyncTypeahead,
     waitForWorkdayReady,
     collectPromptOptions,

@@ -8360,12 +8360,17 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       comboboxTrace(element, `skip hear-about LinkedIn already picked -> "${displayAtStart}"`, {});
       return true;
     }
-    if (hearAboutField && element.getAttribute && element.getAttribute("data-af-hear-about-tried") === "1") {
+    if (
+      hearAboutField &&
+      element.getAttribute &&
+      (element.getAttribute("data-af-hear-about-tried") === "1" ||
+        element.getAttribute("data-af-hear-about-typed") === "1")
+    ) {
       comboboxTrace(element, `skip hear-about already attempted`, { displayAtStart });
       return Boolean(displayAtStart && !isGenericSelectPlaceholder(displayAtStart));
     }
     if (hearAboutField && element.setAttribute) element.setAttribute("data-af-hear-about-tried", "1");
-    // Shared async typeahead (Workday promptOption / hear-about LinkedIn): type → Enter → poll → pick
+    // Shared async typeahead (Workday promptOption / hear-about LinkedIn): type ONCE → Enter → pick.
     if (window.__afWidgets && typeof window.__afWidgets.fillAsyncTypeahead === "function") {
       const asyncOk = await window.__afWidgets.fillAsyncTypeahead(element, desiredText, {
         force: hearAboutField,
@@ -8375,6 +8380,12 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           displayAfter: reactSelectDisplayValue(element),
         });
         return true;
+      }
+      // Hear-about: never fall through to type-to-filter (retypes LinkedIn)
+      // — paloaltonetworks 20261201T202409Z.
+      if (hearAboutField) {
+        comboboxTrace(element, `hear-about async failed — not retrying type-to-filter`, {});
+        return false;
       }
     }
     comboboxTrace(element, `open/fill attempt -> "${desiredText}"`, { displayBefore: displayAtStart });
@@ -12853,14 +12864,12 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       ) {
         optionLabels = smartRecruitersOptionsForLabel(label) || smartRecruitersOptionsForLabel(ownLabel) || [];
       }
-      // Workday "How Did You Hear" is a Search typeahead — do NOT open/discover first (leaves
-      // menus Expanded and pollutes options with phone-code rows). Type LinkedIn → Enter →
-      // first LinkedIn-* chip (leidos 20261201T201449Z: typed LinkedIn, clicked Poland (+48)).
+      // Workday "How Did You Hear": type LinkedIn ONCE → Enter ONCE → click first match.
+      // paloaltonetworks 20261201T202409Z: async + fillReactSelectByClick + GPT each retyped
+      // LinkedIn (~7 times). One shot only — no fillReactSelectByClick / GPT retry.
       if (detectCategory(label) === "hear_about" || detectCategory(ownLabel) === "hear_about") {
-        try {
-          if (element.removeAttribute) element.removeAttribute("data-af-hear-about-tried");
-        } catch {
-          /* ignore */
+        if (element.setAttribute) {
+          element.setAttribute("data-af-hear-about-tried", "1");
         }
         let hearOk = false;
         if (
@@ -12873,16 +12882,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
               pressEnter: true,
             })) === true;
         }
-        if (!hearOk) {
-          hearOk = (await fillReactSelectByClick(element, "LinkedIn")) === true;
+        if (
+          window.__afWidgets &&
+          typeof window.__afWidgets.dismissOpenWorkdayMenus === "function"
+        ) {
+          window.__afWidgets.dismissOpenWorkdayMenus(element);
         }
         if (hearOk) {
-          if (
-            window.__afWidgets &&
-            typeof window.__afWidgets.dismissOpenWorkdayMenus === "function"
-          ) {
-            window.__afWidgets.dismissOpenWorkdayMenus(element);
-          }
           filled.push({
             label,
             value: reactSelectDisplayValue(element) || "LinkedIn",
@@ -12890,11 +12896,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           });
           continue;
         }
+        // Leave unmatched but canGenerate=false and skipQa so GPT does not retype LinkedIn.
         unmatched.push({
           idx: stampIdx(element, label),
           label,
           type: element.type || tag,
           canGenerate: false,
+          skipQaMatch: true,
           options: [],
         });
         continue;
@@ -15033,16 +15041,22 @@ async function fillGeneratedAnswersInPage(answers) {
     if (hearAboutField && /linkedin/i.test(displayAtStart) && !/^https?:/i.test(displayAtStart)) {
       return true;
     }
-    if (hearAboutField && element.getAttribute && element.getAttribute("data-af-hear-about-tried") === "1") {
-      return Boolean(displayAtStart);
+    if (
+      hearAboutField &&
+      element.getAttribute &&
+      (element.getAttribute("data-af-hear-about-tried") === "1" ||
+        element.getAttribute("data-af-hear-about-typed") === "1")
+    ) {
+      return Boolean(displayAtStart && !isGenericSelectPlaceholder(displayAtStart));
     }
     if (hearAboutField && element.setAttribute) element.setAttribute("data-af-hear-about-tried", "1");
-    // Shared async typeahead (Workday promptOption / hear-about LinkedIn): type → Enter → poll → pick
+    // Shared async typeahead: type LinkedIn ONCE only (paloalto 20261201T202409Z).
     if (window.__afWidgets && typeof window.__afWidgets.fillAsyncTypeahead === "function") {
       const asyncOk = await window.__afWidgets.fillAsyncTypeahead(element, desiredText, {
         force: hearAboutField,
       });
       if (asyncOk === true) return true;
+      if (hearAboutField) return false;
     }
     if (element.closest && element.closest(".select-shell") && fillGreenhouseViaReactFiber(element, desiredText)) {
       await dismissOpenGreenhouseComboboxes(element);
@@ -18435,6 +18449,7 @@ el("autofillBtn").addEventListener("click", async () => {
       return out;
     };
     let selectPickCandidates = idxEligible
+      .filter((u) => !u.skipQaMatch)
       .filter((u) => Array.isArray(u.options))
       .map((u) => ({ ...u, options: realSelectOptions(u.options) }))
       .filter((u) => u.options.length > 1);
