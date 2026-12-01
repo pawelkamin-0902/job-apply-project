@@ -545,6 +545,11 @@ function isGenericSelectPlaceholder(text) {
     /^no\s+selection$/i.test(t) ||
     /^not\s+selected$/i.test(t) ||
     /^select\s+option$/i.test(t) ||
+    // Workday closed listbox buttons put the field title + "Select One" in aria-label /
+    // textContent ("How Did You Hear About Us? Select One", "Voivodeship / Province Select One",
+    // "Phone Device Type Select One"). Treating that as a real display made Auto Fill skip
+    // required dropdowns as already-set (sonoco/entrust/myhrabc 20261201T191xxxZ).
+    /\bselect\s+one\b/i.test(t) ||
     // Zoho Recruit picklists use "-None-" as the empty/default option (Salutation, Current Job
     // Title). Treating it as a real answer made Auto Fill open the dropdown twice just to
     // "select" the already-default empty value — confirmed live on 3m-consultancy.

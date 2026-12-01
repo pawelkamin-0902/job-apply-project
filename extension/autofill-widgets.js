@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  if (window.__afWidgets && window.__afWidgets.__version === "1") return;
+  if (window.__afWidgets && window.__afWidgets.__version === "2") return;
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
@@ -137,11 +137,18 @@
     if (!target || !options.length) return null;
     const usable = (t) => t && !/^https?:\/\//i.test(t);
     const norm = (t) => t.toLowerCase().trim();
+    // LinkedIn source: prefer the first LinkedIn-* row after typeahead (user: type LinkedIn,
+    // Enter, click first match) — leidos/palo/entrust/myhrabc 20261201T191xxxZ.
+    if (/^linkedin$/i.test(target)) {
+      const linkedInRows = options.filter((o) => usable(o.text) && /linkedin/i.test(o.text));
+      if (linkedInRows.length) return linkedInRows[0];
+      // After filtering to LinkedIn, Workday may still list only LinkedIn-* — if the list is
+      // the typeahead result set, take the first visible row.
+      const first = options.find((o) => usable(o.text));
+      if (first) return first;
+    }
     return (
       options.find((o) => usable(o.text) && norm(o.text) === target) ||
-      options.find((o) => usable(o.text) && /^linkedin$/i.test(target) && /linkedin\s*post/i.test(o.text)) ||
-      options.find((o) => usable(o.text) && /^linkedin$/i.test(target) && /linkedin\s*ad/i.test(o.text)) ||
-      options.find((o) => usable(o.text) && /^linkedin$/i.test(target) && /linkedin/i.test(o.text)) ||
       options.find((o) => usable(o.text) && (norm(o.text).startsWith(target) || norm(o.text).includes(target))) ||
       options.find((o) => usable(o.text) && target.includes(norm(o.text)) && norm(o.text).length >= 4) ||
       null
@@ -309,7 +316,7 @@
   }
 
   window.__afWidgets = {
-    __version: "1",
+    __version: "2",
     fillAsyncTypeahead,
     waitForWorkdayReady,
     collectPromptOptions,

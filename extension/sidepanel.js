@@ -5574,7 +5574,10 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     // that label genuinely starts with "State" - exactly the conditional-wording risk this was
     // supposed to avoid. Requiring the ENTIRE label correctly excludes any trailing qualifier
     // text, falling through to the old safe behavior (QA bank / manual) for those.
-    { re: /^(state|province)\s*$/i, get: (p) => p.contact.state },
+    {
+      re: /^(state|province|region|county|voivodeship)(\s*\/\s*(state|province|region|county|voivodeship))?\s*$/i,
+      get: (p) => p.contact.state,
+    },
     // Excludes "Country Phone Code" - confirmed live, that field starts with "Country" too and,
     // once excluded from the phone pattern above, would otherwise fall through and get filled
     // with "Poland" (the residence country) instead of being left for the dial-code picker.
@@ -5609,12 +5612,14 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       get: (p) => p.contact.name,
     },
     { re: /^first\s*name|^given\s*name|\bname\s*-\s*first\b|^first$/i, get: (p) => (p.contact.name || "").split(" ")[0] || "" },
-    { re: /^preferred(\s+first)?\s*name/i, get: (p) => (p.contact.name || "").split(" ")[0] || "" },
+    { re: /^preferred(\s+first)?\s*name$/i, get: (p) => (p.contact.name || "").split(" ")[0] || "" },
     { re: /^last\s*name|^family\s*name|^surname\b|\bname\s*-\s*last\b|^last$/i, get: (p) => (p.contact.name || "").split(" ").slice(1).join(" ") },
     // Greenhouse Oportun-style: "Please add your Legal Name (first and middle)…" / Legal Last Name /
     // preferred name — none of the anchored first/last patterns match these long labels.
+    // Do NOT match Workday's optional "I have a preferred name" checkbox
+    // (leidos/palo/entrust/myhrabc/sonoco 20261201T191xxxZ) — that was filled with "Antoni".
     {
-      re: /\blegal\s+name\b|\blegal\s+first\b|\bpreferred\s+name\b|\bname in use\b/i,
+      re: /^(?!.*\bi have a preferred name\b).*(?:\blegal\s+name\b|\blegal\s+first\b|\bpreferred\s+(first\s+)?name\b|\bname in use\b)/i,
       get: (p) => {
         const parts = String(p.contact.name || "").trim().split(/\s+/).filter(Boolean);
         if (!parts.length) return null;
@@ -7329,16 +7334,19 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       const raw = String(element.textContent || "")
         .replace(/\s+/g, " ")
         .trim();
-      if (raw && !isGenericSelectPlaceholder(raw) && !/^select one$/i.test(raw)) {
+      // Bare "Select One" OR "Field Title Select One" (Workday aria-label) = empty
+      // (sonoco/entrust/myhrabc 20261201T191xxxZ skipped required dropdowns as already-set).
+      if (raw && !isGenericSelectPlaceholder(raw) && !/\bselect\s+one\b/i.test(raw)) {
         return raw.replace(/[;,\s]+$/g, "").trim() || raw;
       }
       const aria = ((element.getAttribute("aria-label") || "") + "")
         .replace(/\s*required\s*$/i, "")
         .replace(/\s+/g, " ")
         .trim();
-      if (aria && !isGenericSelectPlaceholder(aria) && !/^select one$/i.test(aria)) {
+      if (aria && !isGenericSelectPlaceholder(aria) && !/\bselect\s+one\b/i.test(aria)) {
         return aria.replace(/[;,\s]+$/g, "").trim() || aria;
       }
+      return "";
     }
     // Committed react-select value is the chip / single-value, never the filter <input>.
     // Reading `.value` first treated typed "LinkedIn Post" as committed, then the next
@@ -11679,6 +11687,22 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     if (isOptionalOptInConsent(ownLabel) || isOptionalOptInConsent(label)) {
       continue;
     }
+    // Workday Apply-with-Resume + optional address locals: do not fill non-required fields
+    // (Polish local lines, preferred-name checkbox, phone extension, apartment, …).
+    // Confirmed leidos/palo/entrust/myhrabc/sonoco 20261201T191xxxZ — Auto Fill overwrote /
+    // invented optional rows while required How-Did-You-Hear / Select One stayed blank.
+    if (
+      typeof isRequiredField === "function" &&
+      !isRequiredField(element, host) &&
+      !isPhoneDialCodePicker(element) &&
+      !(typeof detectCategory === "function" && detectCategory(ownLabel) === "hear_about") &&
+      !(typeof detectCategory === "function" && detectCategory(label) === "hear_about") &&
+      !/^country\b/i.test(ownLabel) &&
+      !isLocationTypeaheadInput(element)
+    ) {
+      console.info(`[Auto Fill] skip optional field "${label}"`);
+      continue;
+    }
     // Dropbox/Workday experience cards: resolve index from "Work Experience N" labels OR
     // from work_title_N / work-experience-N wrappers when the visible label is bare "Job Title".
     let weIdx = workExperienceIndexFromLabel(label);
@@ -12539,6 +12563,22 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         }
       }
     }
+    // Workday Phone Device Type is a listbox <button>, not <select>. When still on
+    // "Select One" (entrust 20261201T191125Z), pick Mobile before discovery/GPT.
+    if (
+      looksLikeComboboxPick(element) &&
+      !comboboxHasDisplayValue(element) &&
+      (/phone\s*device\s*type|\bdevice type\b/i.test(ownLabel) || /phone\s*device\s*type/i.test(label))
+    ) {
+      if ((await fillReactSelectByClick(element, "Mobile")) === true) {
+        filled.push({
+          label,
+          value: reactSelectDisplayValue(element) || "Mobile",
+          source: "default",
+        });
+        continue;
+      }
+    }
 
     // Required native <select>: one real option → pick it; several → stamp for AI option-pick.
     if (tag === "select" && isRequiredField(element, host)) {
@@ -12640,20 +12680,50 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       }
       console.info(`[Auto Fill][combobox-discovery] "${label}" -> ${optionLabels.length} option(s) found`);
       if (detectCategory(label) === "hear_about" || detectCategory(ownLabel) === "hear_about") {
-        const linkedIn =
-          optionLabels.find((t) => /^linkedin$/i.test(String(t).trim())) ||
-          optionLabels.find((t) => /linkedin/i.test(String(t)));
-        if (linkedIn && (await fillReactSelectByClick(element, linkedIn))) {
-          filled.push({ label, value: linkedIn, source: "default" });
+        // Workday source is a typeahead: opening without a query only shows a couple of
+        // unrelated rows (Agency|College / Career Site|Event). Type "LinkedIn" → Enter →
+        // click the first LinkedIn-* option (leidos/palo/entrust/myhrabc 20261201T191xxxZ).
+        // Prefer async typeahead BEFORE a discovery-list pick — list without a query is wrong.
+        try {
+          if (element.removeAttribute) element.removeAttribute("data-af-hear-about-tried");
+        } catch {
+          /* ignore */
+        }
+        let hearOk = false;
+        if (
+          window.__afWidgets &&
+          typeof window.__afWidgets.fillAsyncTypeahead === "function"
+        ) {
+          hearOk =
+            (await window.__afWidgets.fillAsyncTypeahead(element, "LinkedIn", { force: true })) ===
+            true;
+        }
+        if (!hearOk) {
+          hearOk = (await fillReactSelectByClick(element, "LinkedIn")) === true;
+        }
+        if (!hearOk) {
+          const linkedIn =
+            optionLabels.find((t) => /^linkedin$/i.test(String(t).trim())) ||
+            optionLabels.find((t) => /linkedin/i.test(String(t)));
+          if (linkedIn) hearOk = (await fillReactSelectByClick(element, linkedIn)) === true;
+        }
+        if (hearOk) {
+          filled.push({
+            label,
+            value: reactSelectDisplayValue(element) || "LinkedIn",
+            source: "default",
+          });
           continue;
         }
-        // Type-to-filter source picker that renders nothing until it has a query (Ashby):
-        // discovery came back empty, so ask for LinkedIn directly — the click path types it
-        // and picks the matching option (jobs-ashbyhq-com-20260814T075709Z).
-        if (!optionLabels.length && (await fillReactSelectByClick(element, "LinkedIn")) === true) {
-          filled.push({ label, value: reactSelectDisplayValue(element) || "LinkedIn", source: "default" });
-          continue;
-        }
+        // Do not hand GPT the unfiltered 2-row Workday prompt list (entrust → "Other").
+        unmatched.push({
+          idx: stampIdx(element, label),
+          label,
+          type: element.type || tag,
+          canGenerate: false,
+          options: [],
+        });
+        continue;
       }
       if (optionLabels.length === 1 && (await fillSingle(element, optionLabels[0]))) {
         filled.push({ label, value: optionLabels[0], source: "only-option" });
@@ -16384,7 +16454,10 @@ function captureSampleInPage(profile, qaBank) {
     // that label genuinely starts with "State" - exactly the conditional-wording risk this was
     // supposed to avoid. Requiring the ENTIRE label correctly excludes any trailing qualifier
     // text, falling through to the old safe behavior (QA bank / manual) for those.
-    { re: /^(state|province)\s*$/i, get: (p) => p.contact.state },
+    {
+      re: /^(state|province|region|county|voivodeship)(\s*\/\s*(state|province|region|county|voivodeship))?\s*$/i,
+      get: (p) => p.contact.state,
+    },
     // Excludes "Country Phone Code" - confirmed live, that field starts with "Country" too and,
     // once excluded from the phone pattern above, would otherwise fall through and get filled
     // with "Poland" (the residence country) instead of being left for the dial-code picker.
@@ -16419,12 +16492,14 @@ function captureSampleInPage(profile, qaBank) {
       get: (p) => p.contact.name,
     },
     { re: /^first\s*name|^given\s*name|\bname\s*-\s*first\b|^first$/i, get: (p) => (p.contact.name || "").split(" ")[0] || "" },
-    { re: /^preferred(\s+first)?\s*name/i, get: (p) => (p.contact.name || "").split(" ")[0] || "" },
+    { re: /^preferred(\s+first)?\s*name$/i, get: (p) => (p.contact.name || "").split(" ")[0] || "" },
     { re: /^last\s*name|^family\s*name|^surname\b|\bname\s*-\s*last\b|^last$/i, get: (p) => (p.contact.name || "").split(" ").slice(1).join(" ") },
     // Greenhouse Oportun-style: "Please add your Legal Name (first and middle)…" / Legal Last Name /
     // preferred name — none of the anchored first/last patterns match these long labels.
+    // Do NOT match Workday's optional "I have a preferred name" checkbox
+    // (leidos/palo/entrust/myhrabc/sonoco 20261201T191xxxZ) — that was filled with "Antoni".
     {
-      re: /\blegal\s+name\b|\blegal\s+first\b|\bpreferred\s+name\b|\bname in use\b/i,
+      re: /^(?!.*\bi have a preferred name\b).*(?:\blegal\s+name\b|\blegal\s+first\b|\bpreferred\s+(first\s+)?name\b|\bname in use\b)/i,
       get: (p) => {
         const parts = String(p.contact.name || "").trim().split(/\s+/).filter(Boolean);
         if (!parts.length) return null;
