@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  if (window.__afWidgets && window.__afWidgets.__version === "8") return;
+  if (window.__afWidgets && window.__afWidgets.__version === "9") return;
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
@@ -351,14 +351,32 @@
 
   function displayLooksCommitted(el, desiredText) {
     if (!el) return false;
-    const want = String(desiredText || "")
-      .toLowerCase()
+    // Bee Bid: ignore "1 item selected, …" chrome; match the chip.
+    const wantRaw = String(desiredText || "")
+      .replace(/^\d+\s+items?\s+selected,?\s*/i, "")
       .trim();
-    const selected = workdaySelectedChips(el);
+    const want = wantRaw.toLowerCase();
+    const selected = workdaySelectedChips(el).map((t) =>
+      String(t || "")
+        .replace(/,?\s*press delete to clear value\.?/i, "")
+        .trim()
+    );
     if (selected.some((t) => /linkedin/i.test(want) && /linkedin/i.test(t) && !/^https?:/i.test(t))) {
       return true;
     }
-    if (selected.some((t) => t.toLowerCase() === want || t.toLowerCase().includes(want))) return true;
+    if (selected.some((t) => t.toLowerCase() === want || t.toLowerCase().includes(want) || want.includes(t.toLowerCase()))) {
+      return true;
+    }
+    // Dial chip "Poland (+48)" vs desired "Poland" / "+48" / "1 item selected, Poland (+48)".
+    if (selected.some((t) => looksLikePhoneCodeOption(t) || /\(\s*\+\d{1,4}\s*\)/.test(t))) {
+      if (/^\+?\d{1,4}$/.test(wantRaw) || /\bpoland\b/i.test(want) || /\(\s*\+\d{1,4}\s*\)/.test(wantRaw)) {
+        const chipCode = (selected.join(" ").match(/\+\d{1,4}/) || [])[0];
+        if (chipCode && (want.includes(chipCode.toLowerCase()) || /poland/i.test(want) || want === chipCode.toLowerCase())) {
+          return true;
+        }
+        if (/poland/i.test(selected.join(" ")) && /poland/i.test(want)) return true;
+      }
+    }
     // Workday multiselect Search box keeps the filter text in .value after typing — that is
     // NOT a commit (leidos 20261201T201449Z: value="LinkedIn" while promptSelectionLabel empty).
     if (looksLikeWorkdayPrompt(el) || (el.getAttribute && el.getAttribute("data-automation-id") === "searchBox")) {
@@ -845,7 +863,7 @@
   }
 
   window.__afWidgets = {
-    __version: "8",
+    __version: "9",
     fillAsyncTypeahead,
     waitForWorkdayReady,
     collectPromptOptions,

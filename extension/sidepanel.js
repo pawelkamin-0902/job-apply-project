@@ -7395,7 +7395,37 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     return ok;
   }
 
+  // Bee Bid–style Workday multiselect display: committed value is selectedItem chip /
+  // promptSelectionLabel — never the Search input .value (sonoco 20261201T203536Z left
+  // Poland (+48) chip in place while display read "" and retyped into Search).
+  function workdayMultiSelectDisplay(element) {
+    if (!element || !element.closest) return "";
+    const root =
+      element.closest('[data-automation-id="multiSelectContainer"]') ||
+      element.closest('[data-uxi-widget-type="multiselect"]') ||
+      element.closest('[data-automation-id="multiselectInputContainer"]');
+    if (!root) return "";
+    const chips = [...root.querySelectorAll('[data-automation-id="selectedItem"]')]
+      .map((n) => {
+        const aria = String(n.getAttribute("aria-label") || "")
+          .replace(/,?\s*press delete to clear value\.?/i, "")
+          .trim();
+        const text = cleanedText(n)
+          .replace(/,?\s*press delete to clear value\.?/i, "")
+          .trim();
+        return aria || text;
+      })
+      .filter((t) => t && !isGenericSelectPlaceholder(t) && !/^\d+\s+items?\s+selected$/i.test(t));
+    if (chips.length) return chips.join(", ");
+    const labelEl = root.querySelector('[data-automation-id="promptSelectionLabel"]');
+    const label = labelEl && cleanedText(labelEl);
+    if (label && !isGenericSelectPlaceholder(label)) return label;
+    return "";
+  }
+
   function reactSelectDisplayValue(element) {
+    const wdChip = workdayMultiSelectDisplay(element);
+    if (wdChip) return wdChip;
     if (element && element.classList && element.classList.contains("fab-SelectToggle")) {
       const valueNode =
         element.querySelector(".fab-SelectToggle__value") ||
@@ -7476,9 +7506,17 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       element.getAttribute("aria-expanded") === "true" &&
       element.closest &&
       element.closest('[class*="select-module_select"], [data-test-id*="country" i], [id*="q_country"]');
+    // Workday Search box .value is filter text only — Bee Bid ignores it for display.
+    const isWorkdaySearchBox =
+      element &&
+      element.getAttribute &&
+      (element.getAttribute("data-automation-id") === "searchBox" ||
+        element.getAttribute("data-uxi-widget-type") === "selectinput" ||
+        Boolean(element.closest && element.closest('[data-automation-id="multiSelectContainer"]')));
     if (
       !reactSelectFilter &&
       !ukgSelectFilterOpen &&
+      !isWorkdaySearchBox &&
       element &&
       (element.tagName === "INPUT" || element.tagName === "TEXTAREA") &&
       String(element.value || "").trim()
@@ -8306,6 +8344,10 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
   }
 
   async function fillReactSelectByClick(element, desiredText) {
+    // Bee Bid: Workday dial chrome like "1 item selected, Poland (+48)" is not a search query.
+    desiredText = String(desiredText || "")
+      .replace(/^\d+\s+items?\s+selected,?\s*/i, "")
+      .trim();
     // Diagnostic only (temporary, not a fix): the previous fix (closing this widget down after
     // its own commit) did NOT stop the phone/country picker from being changed by a LATER field's
     // own retry - meaning either (a) some GLOBAL keyboard-routing mechanism is still delivering a
@@ -12300,6 +12342,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         filled.push({ label, value: shown, source: "profile" });
         console.info(`[Auto Fill][phone-watch] country picker already showed "${shown}"`);
         await closeComboboxDown();
+        if (window.__afWidgets && typeof window.__afWidgets.dismissOpenWorkdayMenus === "function") {
+          window.__afWidgets.dismissOpenWorkdayMenus(element);
+        }
         watchCountryDisplay();
         traceCountryPickerMutations();
         continue;
@@ -12313,34 +12358,37 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           ) {
             filled.push({ label, value: nowShown || profile.contact.country, source: "profile" });
             await closeComboboxDown();
+            if (window.__afWidgets && typeof window.__afWidgets.dismissOpenWorkdayMenus === "function") {
+              window.__afWidgets.dismissOpenWorkdayMenus(element);
+            }
             continue;
           }
         }
-        // Deliberately ignoring fillReactSelectByClick's own return value here (was `committed
-        // || isCorrectDialCode(nowShown)`) - it can ALSO be fooled by the exact same shape-only
-        // bug just fixed above, via its own internal isReactSelectAlreadySet short-circuit at the
-        // very top: if the widget already shows ANY dial-shaped value (even the wrong one, e.g.
-        // "+374") when this call starts, that check returns true immediately without attempting
-        // anything, `committed` comes back true anyway, and this whole block would have trusted
-        // that false "already correct" via the `||` regardless of what isCorrectDialCode(nowShown)
-        // itself correctly says. Relying solely on the exact-value check below closes that gap.
-        await fillReactSelectByClick(element, profile.contact.country);
+        // Bee Bid: pick by country name only — never "1 item selected, Poland (+48)".
+        const dialDesired = String(profile.contact.country || "").trim();
+        await fillReactSelectByClick(element, dialDesired);
         const nowShown = reactSelectDisplayValue(element);
         if (
           isCorrectDialCode(nowShown) ||
-          (!profile.contact.phone && comboboxValueCommitted(element, profile.contact.country))
+          (!profile.contact.phone && comboboxValueCommitted(element, dialDesired))
         ) {
-          filled.push({ label, value: nowShown || profile.contact.country, source: "profile" });
+          filled.push({ label, value: nowShown || dialDesired, source: "profile" });
           console.info(
-            `[Auto Fill][phone-watch] country picker committed via country name "${profile.contact.country}" (now showing "${nowShown}")`
+            `[Auto Fill][phone-watch] country picker committed via country name "${dialDesired}" (now showing "${nowShown}")`
           );
           await closeComboboxDown();
+          if (window.__afWidgets && typeof window.__afWidgets.dismissOpenWorkdayMenus === "function") {
+            window.__afWidgets.dismissOpenWorkdayMenus(element);
+          }
           watchCountryDisplay();
           traceCountryPickerMutations();
           continue;
         }
       }
       console.warn("[Auto Fill][phone-watch] country picker FAILED to commit any value");
+      if (window.__afWidgets && typeof window.__afWidgets.dismissOpenWorkdayMenus === "function") {
+        window.__afWidgets.dismissOpenWorkdayMenus(element);
+      }
     }
     if (looksLikeComboboxPick(element) && isConsentField(label)) {
       // Optional retention/marketing selects — leave blank (same rule as lone checkboxes).
@@ -14173,7 +14221,35 @@ async function fillGeneratedAnswersInPage(answers) {
     return Boolean(listbox.closest && listbox.closest(".iti, .iti--container"));
   }
 
+  // Kept in sync with runAutofillInPage — Bee Bid–style Workday selectedItem chip display.
+  function workdayMultiSelectDisplay(element) {
+    if (!element || !element.closest) return "";
+    const root =
+      element.closest('[data-automation-id="multiSelectContainer"]') ||
+      element.closest('[data-uxi-widget-type="multiselect"]') ||
+      element.closest('[data-automation-id="multiselectInputContainer"]');
+    if (!root) return "";
+    const chips = [...root.querySelectorAll('[data-automation-id="selectedItem"]')]
+      .map((n) => {
+        const aria = String(n.getAttribute("aria-label") || "")
+          .replace(/,?\s*press delete to clear value\.?/i, "")
+          .trim();
+        const text = cleanedText(n)
+          .replace(/,?\s*press delete to clear value\.?/i, "")
+          .trim();
+        return aria || text;
+      })
+      .filter((t) => t && !isGenericSelectPlaceholder(t) && !/^\d+\s+items?\s+selected$/i.test(t));
+    if (chips.length) return chips.join(", ");
+    const labelEl = root.querySelector('[data-automation-id="promptSelectionLabel"]');
+    const label = labelEl && cleanedText(labelEl);
+    if (label && !isGenericSelectPlaceholder(label)) return label;
+    return "";
+  }
+
   function reactSelectDisplayValue(element) {
+    const wdChip = workdayMultiSelectDisplay(element);
+    if (wdChip) return wdChip;
     if (isSuccessFactorsPicklist(element)) {
       const title = (element.getAttribute && element.getAttribute("title")) || "";
       const placeholder = (element.getAttribute && element.getAttribute("placeholder")) || "";
@@ -14231,9 +14307,16 @@ async function fillGeneratedAnswersInPage(answers) {
       element.getAttribute("aria-expanded") === "true" &&
       element.closest &&
       element.closest('[class*="select-module_select"], [data-test-id*="country" i], [id*="q_country"]');
+    const isWorkdaySearchBox =
+      element &&
+      element.getAttribute &&
+      (element.getAttribute("data-automation-id") === "searchBox" ||
+        element.getAttribute("data-uxi-widget-type") === "selectinput" ||
+        Boolean(element.closest && element.closest('[data-automation-id="multiSelectContainer"]')));
     if (
       !reactSelectFilter &&
       !ukgSelectFilterOpen &&
+      !isWorkdaySearchBox &&
       element &&
       (element.tagName === "INPUT" || element.tagName === "TEXTAREA") &&
       String(element.value || "").trim()
@@ -14998,6 +15081,10 @@ async function fillGeneratedAnswersInPage(answers) {
   }
 
   async function fillReactSelectByClick(element, desiredText) {
+    // Bee Bid: strip Workday "1 item selected, …" chrome before dial/search.
+    desiredText = String(desiredText || "")
+      .replace(/^\d+\s+items?\s+selected,?\s*/i, "")
+      .trim();
     // Diagnostic only (temporary, not a fix): the previous fix (closing this widget down after
     // its own commit) did NOT stop the phone/country picker from being changed by a LATER field's
     // own retry - meaning either (a) some GLOBAL keyboard-routing mechanism is still delivering a
