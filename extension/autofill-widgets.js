@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  if (window.__afWidgets && window.__afWidgets.__version === "9") return;
+  if (window.__afWidgets && window.__afWidgets.__version === "10") return;
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
@@ -286,6 +286,9 @@
     const global = [];
     for (const n of nodes) {
       if (!isVisible(n) || seen.has(n)) continue;
+      // Committed chips are not dropdown choices (phone/LinkedIn selectedItem).
+      if (n.getAttribute("data-automation-id") === "selectedItem") continue;
+      if (n.closest && n.closest('[data-automation-id="selectedItemList"]')) continue;
       const text = cleaned(n);
       if (!text || /^(loading|searching|no (options|matches)|type to search)/i.test(text)) continue;
       seen.add(n);
@@ -345,8 +348,16 @@
         '[data-automation-id="selectedItem"], [data-automation-id="promptSelectedItem"], [data-automation-id="menuItemSelected"]'
       ),
     ]
-      .map(cleaned)
-      .filter(Boolean);
+      .map((n) => {
+        const aria = String(n.getAttribute("aria-label") || "")
+          .replace(/,?\s*press delete to clear value\.?/i, "")
+          .trim();
+        const text = cleaned(n)
+          .replace(/,?\s*press delete to clear value\.?/i, "")
+          .trim();
+        return aria || text;
+      })
+      .filter((t) => t && !/^\d+\s+items?\s+selected$/i.test(t));
   }
 
   function displayLooksCommitted(el, desiredText) {
@@ -676,7 +687,9 @@
         simulateClick(match.el);
         await sleep(400);
         const ok =
-          displayLooksCommitted(searchEl, desiredText) || /linkedin/i.test(match.text);
+          displayLooksCommitted(searchEl, desiredText) ||
+          workdaySelectedChips(searchEl).some((t) => /linkedin/i.test(t)) ||
+          /linkedin/i.test(match.text);
         dismissOpenWorkdayMenus(searchEl);
         console.info(`[Auto Fill][async-typeahead] ${ok ? "COMMITTED" : "FAILED"} via "${match.text}"`);
         return ok;
@@ -723,10 +736,13 @@
       console.info(`[Auto Fill][async-typeahead] clicking option "${match.text}"`);
       simulateClick(match.el);
       await sleep(450);
+      // Commit = selectedItem chip (same rule as phone dial), not Search .value.
       const ok =
-        displayLooksCommitted(searchEl, desiredText) || /linkedin/i.test(match.text);
+        displayLooksCommitted(searchEl, desiredText) ||
+        (hearAbout && workdaySelectedChips(searchEl).some((t) => /linkedin/i.test(t))) ||
+        (hearAbout && /linkedin/i.test(match.text));
       console.info(
-        `[Auto Fill][async-typeahead] ${ok ? "COMMITTED" : "FAILED"} via "${match.text}" (attempt ${attemptNo})`
+        `[Auto Fill][async-typeahead] ${ok ? "COMMITTED" : "FAILED"} via "${match.text}" chips=${JSON.stringify(workdaySelectedChips(searchEl))} (attempt ${attemptNo})`
       );
       dismissOpenWorkdayMenus(searchEl);
       return ok;
@@ -863,7 +879,7 @@
   }
 
   window.__afWidgets = {
-    __version: "9",
+    __version: "10",
     fillAsyncTypeahead,
     waitForWorkdayReady,
     collectPromptOptions,
