@@ -1534,8 +1534,32 @@ function collectRadioCheckboxGroups() {
         // with option labels on sibling <label for="56:_item_N"> — no <fieldset>.
         const labelledby = node.getAttribute("aria-labelledby");
         if (labelledby) {
-          const el = document.getElementById(labelledby.split(/\s+/)[0]);
-          if (el && cleanedText(el)) groupLabel = cleanedText(el);
+          for (const id of labelledby.split(/\s+/)) {
+            const el = id && document.getElementById(id);
+            if (el && cleanedText(el)) {
+              groupLabel = cleanedText(el);
+              break;
+            }
+            // UKG (apply.ukg.com): aria-labelledby points at a missing `…_legend` id while the
+            // real question lives on `…_label` (apply-ukg-com-20261201T174339Z). Without this,
+            // the group label fell through to the UUID `name` and GPT saw nonsense.
+            if (id && /_legend$/i.test(id)) {
+              const alt = document.getElementById(id.replace(/_legend$/i, "_label"));
+              if (alt && cleanedText(alt)) {
+                groupLabel = cleanedText(alt);
+                break;
+              }
+            }
+          }
+        }
+        if (!groupLabel && node.id) {
+          let forLab = null;
+          try {
+            forLab = document.querySelector(`label[for="${CSS.escape(node.id)}"]`);
+          } catch {
+            forLab = null;
+          }
+          if (forLab && cleanedText(forLab)) groupLabel = cleanedText(forLab);
         }
       }
     }
@@ -1613,6 +1637,18 @@ function collectRadioCheckboxGroups() {
       const n = (els[0].name || "").trim().replace(/^eeoc[._-]/i, "").replace(/[._-]+/g, " ").trim();
       if (n) groupLabel = n;
     }
+    // UKG / similar: option aria-label is "Yes, <full question>" when group aria-labelledby
+    // is broken — recover the question before falling back to a UUID name.
+    if (!groupLabel) {
+      for (const el of els) {
+        const aria = (el.getAttribute && el.getAttribute("aria-label")) || "";
+        const m = aria.match(/^(?:yes|no)[,:\s]+(.+)$/i);
+        if (m && m[1].trim().length > 8) {
+          groupLabel = m[1].trim();
+          break;
+        }
+      }
+    }
     // Comeet stamps the full question text on each radio's `name` (and often a nearby
     // `legend.question-title`). Use that when fieldset climb missed — name values like
     // "gender" stay excluded by requiring spaces / "?" / length.
@@ -1627,7 +1663,11 @@ function collectRadioCheckboxGroups() {
         // to this exact shape: a bare `\d{6,}` test also swallowed Rippling's
         // `customQuestions.<hex>.<uuid>` names, and those groups have no other label source,
         // so they fell apart into lone Yes/No checkboxes (ats-rippling-com-20260803T083443Z).
-        !/^section_\d+_question_\d+$/i.test(n)
+        !/^section_\d+_question_\d+$/i.test(n) &&
+        // UKG Position_Specific_Questions_<uuid> — machine id, not a question
+        // (apply-ukg-com-20261201T174339Z).
+        !/^position_specific_questions_[0-9a-f_]+$/i.test(n) &&
+        !/^[0-9a-f]{8}(_[0-9a-f]{4}){3}_[0-9a-f]{12}$/i.test(n)
       ) {
         if (n.length > 20 || /\s/.test(n) || /\?/.test(n)) groupLabel = n;
       }
@@ -1737,6 +1777,24 @@ function collectRadioCheckboxGroups() {
         if (!optionLabel && el.id) {
           const workableOpt = document.getElementById(`radio_label_${el.id}`);
           if (workableOpt && cleanedText(workableOpt)) optionLabel = cleanedText(workableOpt);
+        }
+        // UKG custom radios: visible "Yes"/"No" in `.radio-module_selector-label`, while
+        // aria-label is "Yes, Do you have any personal…". Prefer the short visible text so
+        // yesNoGroup / relatives→No matching works (apply-ukg-com-20261201T174339Z).
+        if (!optionLabel && el.closest) {
+          const ukgWrap = el.closest(
+            ".radio-module_selector__tTwv3, .radio-module_selector, [class*='radio-module_selector']"
+          );
+          const ukgLab =
+            ukgWrap && ukgWrap.querySelector("[class*='selector-label'], [id$='-label']");
+          if (ukgLab && cleanedText(ukgLab) && cleanedText(ukgLab).length <= 40) {
+            optionLabel = cleanedText(ukgLab);
+          }
+        }
+        if (!optionLabel) {
+          const aria = (el.getAttribute && el.getAttribute("aria-label")) || "";
+          const short = aria.match(/^(yes|no)\b/i);
+          if (short) optionLabel = short[1];
         }
         if (!optionLabel) optionLabel = resolveOwnLabel(el) || "";
         return { element: el, optionLabel: normalizeLabel(optionLabel) };
@@ -2232,6 +2290,32 @@ function formatCalendarDate(date, order) {
  * Profile-driven notice / availability answer: "1 week" for notice questions, formatted date for pickers.
  * prefs: { noticeWeeks, availabilitySnapMonday }
  */
+function isCalendarDatePicker(element) {
+  if (!element || !element.getAttribute) return false;
+  const type = (element.type || "").toLowerCase();
+  if (type === "date" || type === "datetime-local") return true;
+  const popup = element.getAttribute("aria-haspopup") || "";
+  const hint = [
+    element.getAttribute("aria-label") || "",
+    element.placeholder || "",
+    element.id || "",
+    element.className || "",
+    (element.getAttribute("data-test-id") || ""),
+  ].join(" ");
+  if (popup === "dialog" && /select date|datepicker|ocpicker|calendar|startdate|start[_-]?date|available/i.test(hint)) {
+    return true;
+  }
+  if (
+    element.closest &&
+    element.closest(
+      '.ocpicker-module_picker, [class*="datepicker"], [class*="ocpicker"], [class*="DatePicker"], [data-test-id*="startdate" i]'
+    )
+  ) {
+    return popup === "dialog" || /select date/i.test(hint);
+  }
+  return false;
+}
+
 function resolveAvailabilityFillValue(label, element, profile, prefs) {
   if (!isAvailabilityOrNoticeLabel(label)) return null;
   const weeks = normalizeNoticeWeeks((prefs && prefs.noticeWeeks) ?? 1);
@@ -2241,7 +2325,9 @@ function resolveAvailabilityFillValue(label, element, profile, prefs) {
   const numeric = isNumericInputField(element);
   const country = profile && profile.contact && profile.contact.country;
   const startDate = computeEarliestStartDate(weeks, snapMonday);
-  const order = guessDateFormatOrder(element, country);
+  // UKG/Ultimate date dialogs (aria-haspopup=dialog, "Select date") accept typed ISO better
+  // than a locale guess — apply-ukg-com-20261201T174339Z left the field blank after dmy/GPT.
+  const order = isCalendarDatePicker(element) ? "iso" : guessDateFormatOrder(element, country);
 
   const asksNoticePhrase =
     /\bnotice period\b|how much notice|weeks?\s+of\s+notice|notice would you need/i.test(blob);

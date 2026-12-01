@@ -5145,7 +5145,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
   // Phenom Adobe (20260813T100512Z): required "I hereby certify … true and accurate" has
   // neither agree/consent/privacy in the sentence — still a per-application acknowledgement.
   const CONSENT_RE =
-    /\b(i|you) agree\b|\bconsent\b|privacy polic|privacy notice|you declare that you have read|terms (and|&)? ?conditions|terms of service|share your (cv|resume|data|information)|\b(i hereby )?certify\b|\btrue and accurate\b/i;
+    /\b(i|you) agree\b|\bi accept\b|\bconsent\b|privacy polic|privacy notice|you declare that you have read|terms (and|&)? ?conditions|terms of service|share your (cv|resume|data|information)|\b(i hereby )?certify\b|\btrue and accurate\b/i;
   function isConsentField(label) {
     return CONSENT_RE.test(label);
   }
@@ -5551,7 +5551,12 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     // (e.g. "location") would otherwise swallow a field a later, narrower pattern should
     // have matched instead.
     { re: /postal\s*code|zip\s*code|\bzip\b|\bpostcode\b|\bpost\s*code\b/i, get: (p) => p.contact.postal_code },
-    { re: /^street\b|address\s*line\s*1\b|^address$/i, get: (p) => p.contact.street_address },
+    // "Home Address" / "Address Line 1" — not "Home Address Line 2" (UKG apply-ukg-com-20261201T174339Z
+    // left line 1 for GPT and stuffed the street into line 2 via a learned QA).
+    {
+      re: /^(home\s+)?address(?:\s*line\s*1)?$|^street\b|address\s*line\s*1\b/i,
+      get: (p) => p.contact.street_address,
+    },
     // Broadened beyond a bare leading "City" after a real Greenhouse form's "Enter your current
     // location city" fell through unmatched - "city" is the LAST word, not the first, in that
     // phrasing, so the anchored-to-start pattern never matched it even though it's asking for
@@ -5668,7 +5673,16 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     // autocomplete="tel-country-code"> labeled "Country Phone Code" — not Greenhouse/Oracle
     // combobox chrome, so the widget checks above never fired and the required dial-code
     // select stayed on "Please Select".
-    if (element.id && /countryPhoneCode|country-phone-code/i.test(element.id)) return true;
+    if (element.id && /countryPhoneCode|country-phone-code|phone-country-code/i.test(element.id)) return true;
+    const testId = (element.getAttribute && element.getAttribute("data-test-id")) || "";
+    const wrapTestId =
+      (element.closest &&
+        element.closest("[data-test-id]") &&
+        element.closest("[data-test-id]").getAttribute("data-test-id")) ||
+      "";
+    // UKG (apply.ukg.com): dial picker inherits legend "Phone" but aria-label/placeholder are
+    // "Country code" / "Select country code" (apply-ukg-com-20261201T174339Z).
+    if (/phone-country-code|country-code|countryPhoneCode/i.test(`${testId} ${wrapTestId}`)) return true;
     const autocomplete = (element.getAttribute && element.getAttribute("autocomplete")) || "";
     if (/^tel-country-code$/i.test(autocomplete)) return true;
     // Greenhouse remix job-boards: bare "Country" combobox id=country next to iti phone
@@ -5691,9 +5705,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       if (/country\s*code|dial\s*code|calling\s*code/i.test(hint)) return true;
     }
     const own =
-      (typeof resolveOwnLabel === "function" && normalizeLabel(resolveOwnLabel(element) || "")) ||
-      ((element.getAttribute && element.getAttribute("aria-label")) || "");
-    if (/country\s*(phone\s*)?code|phone\s*country\s*code|dial(ing)?\s*code|calling\s*code/i.test(own)) {
+      (typeof resolveOwnLabel === "function" && normalizeLabel(resolveOwnLabel(element) || "")) || "";
+    const aria = (element.getAttribute && element.getAttribute("aria-label")) || "";
+    const ph = element.placeholder || "";
+    const hints = `${own} ${aria} ${ph}`;
+    if (/country\s*(phone\s*)?code|phone\s*country\s*code|dial(ing)?\s*code|calling\s*code|select country code/i.test(hints)) {
       return true;
     }
     return false;
@@ -5795,7 +5811,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     // stayed in "need your input" instead of reusing the default No.
     {
       key: "related_to_employee",
-      re: /\brelatives?\b|\brelated to anyone\b|\bfamily\b.{0,40}(?:employ|work|at|with|member|\bin\b)|\bknow anyone\b.{0,30}(?:work|employ)|\brelationship\b.{0,40}(?:family|relative|employ)/i,
+      re: /\brelatives?\b|\brelated to anyone\b|\bfamilial\b|\bfamily\b.{0,40}(?:employ|work|at|with|member|\bin\b)|\bknow anyone\b.{0,30}(?:work|employ)|\brelationship\b.{0,40}(?:family|relative|employ|within|at)|personal or familial relationships/i,
     },
     // Pinpoint HQ boolean: "Have you been referred to this role?" — default No like relatives.
     // Confirmed live newfireglobal.pinpointhq.com 20260812T161501Z.
@@ -6562,31 +6578,48 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     } else if (el.tagName === "SPL-RADIO" || (el.getAttribute && el.getAttribute("role") === "radio" && el.tagName.includes("-"))) {
       el.click();
     } else {
-      // Comeet (and similar) zero-size styled radios: Angular binds via the visible
-      // label/option-title click, not a programmatic `.checked` write. Prefer the label.
-      const label =
-        (el.id &&
-          (() => {
-            try {
-              return document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-            } catch {
-              return null;
-            }
-          })()) ||
-        (el.closest && el.closest("li") && el.closest("li").querySelector("label.checkboxLabel, label")) ||
-        (el.closest && el.closest("label"));
-      if (label) {
-        label.click();
-      } else if (el.closest && el.closest('[role="radio"]')) {
-        el.closest('[role="radio"]').click();
+      // UKG radio/checkbox modules: click the painted selector (input is opacity:0 overlay).
+      // Label-only clicks left Yes/No + I Accept unchecked (apply-ukg-com-20261201T174339Z).
+      const ukgSel =
+        el.closest &&
+        el.closest(
+          ".radio-module_selector__tTwv3, .checkbox-module_selector__iBN7W, [class*='radio-module_selector'], [class*='checkbox-module_selector']"
+        );
+      if (ukgSel) {
+        try {
+          if (typeof simulateClick === "function") simulateClick(ukgSel);
+          else ukgSel.click();
+        } catch {
+          /* ignore */
+        }
+        if (!el.checked) nativeSetChecked(el, true);
       } else {
-        // Confirmed live: setting `.checked = true` and THEN calling the real `.click()`
-        // afterward used to unconditionally flip it right back to unchecked - a genuine
-        // `.click()` on a checkbox always TOGGLES its current state, regardless of how that
-        // state got there. nativeSetChecked is the one and only place `checked` gets set now,
-        // so there's no second toggle left to undo it (see its own comment for why it's needed
-        // at all, over a plain assignment).
-        nativeSetChecked(el, true);
+        // Comeet (and similar) zero-size styled radios: Angular binds via the visible
+        // label/option-title click, not a programmatic `.checked` write. Prefer the label.
+        const label =
+          (el.id &&
+            (() => {
+              try {
+                return document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+              } catch {
+                return null;
+              }
+            })()) ||
+          (el.closest && el.closest("li") && el.closest("li").querySelector("label.checkboxLabel, label")) ||
+          (el.closest && el.closest("label"));
+        if (label) {
+          label.click();
+        } else if (el.closest && el.closest('[role="radio"]')) {
+          el.closest('[role="radio"]').click();
+        } else {
+          // Confirmed live: setting `.checked = true` and THEN calling the real `.click()`
+          // afterward used to unconditionally flip it right back to unchecked - a genuine
+          // `.click()` on a checkbox always TOGGLES its current state, regardless of how that
+          // state got there. nativeSetChecked is the one and only place `checked` gets set now,
+          // so there's no second toggle left to undo it (see its own comment for why it's needed
+          // at all, over a plain assignment).
+          nativeSetChecked(el, true);
+        }
       }
     }
     // Lever (and similar) Yes/No use checkboxes with a shared name — both can stay checked.
@@ -9409,8 +9442,39 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     }
     if (tag === "select") return setSelectValue(element, value);
     if (element.type === "checkbox" || element.type === "radio") {
-      nativeSetChecked(element, Boolean(value));
-      return true;
+      const wantOn = Boolean(value);
+      nativeSetChecked(element, wantOn);
+      // UKG custom checkbox/radio modules: opacity-0 input over a painted selector; label
+      // clicks / property writes often don't stick (apply-ukg-com-20261201T174339Z I Accept).
+      if (wantOn && !element.checked && element.closest) {
+        const sel = element.closest(
+          ".checkbox-module_selector__iBN7W, .radio-module_selector__tTwv3, [class*='checkbox-module_selector'], [class*='radio-module_selector']"
+        );
+        if (sel) {
+          try {
+            if (typeof simulateClick === "function") simulateClick(sel);
+            else sel.click();
+          } catch {
+            /* ignore */
+          }
+          if (!element.checked) {
+            try {
+              const mark =
+                sel.querySelector(
+                  ".checkbox-module_checkmark__Fn-U-, [class*='checkbox-module_checkmark'], [class*='radio-module_radio-button']"
+                ) || sel.querySelector("label");
+              if (mark) {
+                if (typeof simulateClick === "function") simulateClick(mark);
+                else mark.click();
+              }
+            } catch {
+              /* ignore */
+            }
+          }
+          if (!element.checked) nativeSetChecked(element, true);
+        }
+      }
+      return wantOn ? Boolean(element.checked) : !element.checked;
     }
     // Zoho Recruit Mobile/phone widget — must run before the generic setPhoneValue/
     // combobox paths so the dial-code picker and local-number input stay in sync.
@@ -9427,6 +9491,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       successFactorsPicklistAlreadySet(element, value)
     ) {
       return true;
+    }
+    // UKG / Ultimate "Select date" dialogs are role=combobox + aria-haspopup=dialog — NOT a
+    // listbox of options. Combobox discovery scraped calendar chrome (38 fake options) and
+    // never committed (apply-ukg-com-20261201T174339Z). Type the date instead.
+    if (typeof isCalendarDatePicker === "function" && isCalendarDatePicker(element)) {
+      nativeSet(element, value);
+      return Boolean(String(element.value || "").trim());
     }
     if (looksLikeComboboxPick(element)) {
       const comboOk = await fillReactSelectByClick(element, value);
@@ -10818,6 +10889,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       }
       const consentPick =
         clickGroupOption(group.options, "I agree") ||
+        clickGroupOption(group.options, "I Accept") ||
         clickGroupOption(group.options, "Agree") ||
         clickGroupOption(group.options, "Yes") ||
         clickGroupOption(group.options, "Accept");
@@ -11389,6 +11461,12 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         continue;
       }
     }
+    // UKG dial picker inherits legend "Phone" so STRUCTURED phone matched and stuffed the
+    // E.164 / local number into the country-code combobox (apply-ukg-com-20261201T174339Z).
+    // Clear that and let the dial-code path below pick "Poland (+48)" instead.
+    if (isPhoneDialCodePicker(element)) {
+      structuredValue = null;
+    }
     if (structuredValue && (await fillSingle(element, structuredValue))) {
       filled.push({ label, value: String(structuredValue), source: "profile" });
       // Diagnostic only (temporary, not a fix): reported live that an intl-tel-input-wrapped
@@ -11475,8 +11553,16 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       // verification, not just shape verification.
       const phoneDigitsForCheck = String(profile.contact.phone || "").replace(/[^\d+]/g, "");
       const isCorrectDialCode = (v) => {
-        const code = String(v || "").trim();
-        if (!/^\+\d{1,4}$/.test(code)) return false;
+        const raw = String(v || "").trim();
+        if (!raw) return false;
+        // UKG shows "🇵🇱 (+48) Poland" (apply-ukg-com-20261201T174339Z) — extract (+NN) / +NN.
+        const embedded = raw.match(/\(\s*(\+\d{1,4})\s*\)/) || raw.match(/(^|[^\d])(\+\d{1,4})(?!\d)/);
+        const code = embedded ? embedded[1] || embedded[2] : raw;
+        if (!/^\+\d{1,4}$/.test(code)) {
+          // Country-name-only display (Greenhouse sometimes) — accept when profile country matches.
+          const country = String((profile.contact && profile.contact.country) || "").trim();
+          return Boolean(country) && new RegExp(`\\b${country.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(raw);
+        }
         // Full E.164 ("+4857…") or local digits that still start with the calling-code digits.
         if (phoneDigitsForCheck.startsWith(code)) return true;
         const bare = code.replace(/^\+/, "");
@@ -11691,7 +11777,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     ) {
       qaMatch = null;
     }
-    if (looksLikeComboboxPick(element) && !isPhoneDialCodePicker(element)) {
+    // UKG "Select date" is role=combobox + aria-haspopup=dialog — skip the listbox path
+    // (apply-ukg-com-20261201T174339Z scraped 38 calendar chrome "options").
+    if (
+      looksLikeComboboxPick(element) &&
+      !isPhoneDialCodePicker(element) &&
+      !(typeof isCalendarDatePicker === "function" && isCalendarDatePicker(element))
+    ) {
       const screenCat = detectCategory(label);
       // Greenhouse "Do you have experience with X?" Yes/No — pick Yes (no per-tech matching).
       if (
@@ -12528,26 +12620,45 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           splHost.querySelector("input[type='checkbox']");
         if (inner && typeof nativeSetChecked === "function") nativeSetChecked(inner, true);
       } else {
-        const wrap = element.closest && element.closest("label");
-        if (wrap) wrap.click();
-        else if (element.id) {
-          try {
-            const forLab = document.querySelector(`label[for="${CSS.escape(element.id)}"]`);
-            if (forLab) forLab.click();
-          } catch {
-            /* ignore */
+        // Prefer fillSingle — UKG checkbox-module needs selector/checkmark clicks
+        // (apply-ukg-com-20261201T174339Z reported consent filled while DOM stayed unchecked).
+        const ukgSel =
+          element.closest &&
+          element.closest(
+            ".checkbox-module_selector__iBN7W, [class*='checkbox-module_selector']"
+          );
+        if (ukgSel) {
+          await fillSingle(element, true);
+        } else {
+          const wrap = element.closest && element.closest("label");
+          if (wrap) wrap.click();
+          else if (element.id) {
+            try {
+              const forLab = document.querySelector(`label[for="${CSS.escape(element.id)}"]`);
+              if (forLab) forLab.click();
+            } catch {
+              /* ignore */
+            }
           }
+          await fillSingle(element, true);
         }
-        await fillSingle(element, true);
       }
       if (element.getAttribute("ischecked") != null) {
         element.setAttribute("ischecked", "true");
       }
-      filled.push({
-        label: label && label !== "(no label)" ? label : "privacy / consent",
-        value: "yes",
-        source: "consent",
-      });
+      if (
+        element.checked ||
+        element.getAttribute("ischecked") === "true" ||
+        element.getAttribute("aria-checked") === "true"
+      ) {
+        filled.push({
+          label: label && label !== "(no label)" ? label : "privacy / consent",
+          value: "yes",
+          source: "consent",
+        });
+      } else {
+        unmatched.push({ label, type: element.type, canGenerate: false });
+      }
       continue;
     }
     const qaMatch = matchQaBank(label);
@@ -15009,7 +15120,15 @@ async function fillGeneratedAnswersInPage(answers) {
     // full E.164 number as a combobox pick and discovery found 0 options for ~10s.
     if (element.id && /^country-codes-dropdown/i.test(element.id)) return true;
     // Phenom native Country Phone Code <select> — kept in sync with runAutofillInPage.
-    if (element.id && /countryPhoneCode|country-phone-code/i.test(element.id)) return true;
+    if (element.id && /countryPhoneCode|country-phone-code|phone-country-code/i.test(element.id)) return true;
+    const testId = (element.getAttribute && element.getAttribute("data-test-id")) || "";
+    const wrapTestId =
+      (element.closest &&
+        element.closest("[data-test-id]") &&
+        element.closest("[data-test-id]").getAttribute("data-test-id")) ||
+      "";
+    // UKG dial picker inherits legend "Phone" (apply-ukg-com-20261201T174339Z).
+    if (/phone-country-code|country-code|countryPhoneCode/i.test(`${testId} ${wrapTestId}`)) return true;
     const autocomplete = (element.getAttribute && element.getAttribute("autocomplete")) || "";
     if (/^tel-country-code$/i.test(autocomplete)) return true;
     // Greenhouse remix: #country next to iti phone (lokainc 20260813T112331Z).
@@ -15034,8 +15153,14 @@ async function fillGeneratedAnswersInPage(answers) {
       (typeof resolveOwnLabel === "function" &&
         typeof normalizeLabel === "function" &&
         normalizeLabel(resolveOwnLabel(element) || "")) ||
-      ((element.getAttribute && element.getAttribute("aria-label")) || "");
-    if (/country\s*(phone\s*)?code|phone\s*country\s*code|dial(ing)?\s*code|calling\s*code/i.test(own)) {
+      "";
+    const aria = (element.getAttribute && element.getAttribute("aria-label")) || "";
+    const ph = element.placeholder || "";
+    if (
+      /country\s*(phone\s*)?code|phone\s*country\s*code|dial(ing)?\s*code|calling\s*code|select country code/i.test(
+        `${own} ${aria} ${ph}`
+      )
+    ) {
       return true;
     }
     return false;
@@ -15701,7 +15826,12 @@ function captureSampleInPage(profile, qaBank) {
     // (e.g. "location") would otherwise swallow a field a later, narrower pattern should
     // have matched instead.
     { re: /postal\s*code|zip\s*code|\bzip\b|\bpostcode\b|\bpost\s*code\b/i, get: (p) => p.contact.postal_code },
-    { re: /^street\b|address\s*line\s*1\b|^address$/i, get: (p) => p.contact.street_address },
+    // "Home Address" / "Address Line 1" — not "Home Address Line 2" (UKG apply-ukg-com-20261201T174339Z
+    // left line 1 for GPT and stuffed the street into line 2 via a learned QA).
+    {
+      re: /^(home\s+)?address(?:\s*line\s*1)?$|^street\b|address\s*line\s*1\b/i,
+      get: (p) => p.contact.street_address,
+    },
     // Broadened beyond a bare leading "City" after a real Greenhouse form's "Enter your current
     // location city" fell through unmatched - "city" is the LAST word, not the first, in that
     // phrasing, so the anchored-to-start pattern never matched it even though it's asking for
@@ -15853,7 +15983,7 @@ function captureSampleInPage(profile, qaBank) {
     },
     {
       key: "related_to_employee",
-      re: /\brelatives?\b|\brelated to anyone\b|\bfamily\b.{0,40}(?:employ|work|at|with|member|\bin\b)|\bknow anyone\b.{0,30}(?:work|employ)|\brelationship\b.{0,40}(?:family|relative|employ)/i,
+      re: /\brelatives?\b|\brelated to anyone\b|\bfamilial\b|\bfamily\b.{0,40}(?:employ|work|at|with|member|\bin\b)|\bknow anyone\b.{0,30}(?:work|employ)|\brelationship\b.{0,40}(?:family|relative|employ|within|at)|personal or familial relationships/i,
     },
     {
       key: "employee_referral",
@@ -16044,7 +16174,7 @@ function captureSampleInPage(profile, qaBank) {
   // per-company data-sharing consent question - only matched "i agree" before, missing this
   // equally common second-person phrasing of the exact same kind of consent decision.
   const CONSENT_RE =
-    /\b(i|you) agree\b|\bconsent\b|privacy polic|privacy notice|you declare that you have read|terms (and|&)? ?conditions|terms of service|share your (cv|resume|data|information)|\b(i hereby )?certify\b|\btrue and accurate\b/i;
+    /\b(i|you) agree\b|\bi accept\b|\bconsent\b|privacy polic|privacy notice|you declare that you have read|terms (and|&)? ?conditions|terms of service|share your (cv|resume|data|information)|\b(i hereby )?certify\b|\btrue and accurate\b/i;
   function isConsentField(label) {
     return CONSENT_RE.test(label);
   }
@@ -16356,7 +16486,7 @@ const MATCH_CATEGORY_PATTERNS = [
   },
   {
     key: "related_to_employee",
-    re: /\brelatives?\b|\brelated to anyone\b|\bfamily\b.{0,40}(?:employ|work|at|with|member|\bin\b)|\bknow anyone\b.{0,30}(?:work|employ)|\brelationship\b.{0,40}(?:family|relative|employ)/i,
+    re: /\brelatives?\b|\brelated to anyone\b|\bfamilial\b|\bfamily\b.{0,40}(?:employ|work|at|with|member|\bin\b)|\bknow anyone\b.{0,30}(?:work|employ)|\brelationship\b.{0,40}(?:family|relative|employ|within|at)|personal or familial relationships/i,
   },
   {
     key: "employee_referral",
