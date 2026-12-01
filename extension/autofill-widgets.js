@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  if (window.__afWidgets && window.__afWidgets.__version === "2") return;
+  if (window.__afWidgets && window.__afWidgets.__version === "3") return;
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
@@ -83,10 +83,23 @@
 
   function dispatchKey(el, key) {
     const keyCode = key === "Enter" ? 13 : key === "Escape" ? 27 : key === "ArrowDown" ? 40 : 0;
-    const init = { key, code: key, keyCode, which: keyCode, bubbles: true, cancelable: true };
-    el.dispatchEvent(new KeyboardEvent("keydown", init));
-    el.dispatchEvent(new KeyboardEvent("keypress", init));
-    el.dispatchEvent(new KeyboardEvent("keyup", init));
+    const code = key === "Enter" ? "Enter" : key === "Escape" ? "Escape" : key === "ArrowDown" ? "ArrowDown" : key;
+    const init = {
+      key,
+      code,
+      keyCode,
+      which: keyCode,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    };
+    for (const type of ["keydown", "keypress", "keyup"]) {
+      try {
+        el.dispatchEvent(new KeyboardEvent(type, init));
+      } catch {
+        el.dispatchEvent(new Event(type, { bubbles: true, cancelable: true }));
+      }
+    }
   }
 
   function nativeSet(el, value) {
@@ -112,40 +125,91 @@
     }
   }
 
-  function collectPromptOptions() {
+  function workdayPromptRoot(el) {
+    if (!el || !el.closest) return null;
+    return (
+      el.closest('[data-automation-id="multiSelectContainer"]') ||
+      el.closest('[data-automation-id="multiselectInputContainer"]') ||
+      el.closest('[data-uxi-widget-type="multiselect"]') ||
+      el.closest('[data-automation-id^="formField-"]') ||
+      null
+    );
+  }
+
+  function looksLikePhoneCodeOption(text) {
+    return /\(\s*\+\d{1,4}\s*\)/.test(String(text || "")) || /^\+\d{1,4}$/.test(String(text || "").trim());
+  }
+
+  /**
+   * Collect visible prompt/listbox options. When anchor is set, prefer options tied to that
+   * field so hear-about LinkedIn cannot click leftover Country Phone Code rows
+   * (leidos 20261201T201449Z clicked "Poland (+48)" while LinkedIn was still typed in Search).
+   */
+  function collectPromptOptions(anchor) {
+    const root = workdayPromptRoot(anchor);
+    const listboxIds = new Set();
+    if (anchor) {
+      for (const attr of ["aria-controls", "aria-owns", "aria-activedescendant"]) {
+        const raw = (anchor.getAttribute && anchor.getAttribute(attr)) || "";
+        for (const id of String(raw).split(/\s+/)) {
+          if (id) listboxIds.add(id);
+        }
+      }
+    }
+
     const nodes = [
       ...document.querySelectorAll('[data-automation-id="promptOption"]'),
       ...document.querySelectorAll('[data-automation-id="promptLeafNode"], [data-automation-id="menuItem"]'),
       ...document.querySelectorAll('[role="option"], [role="listbox"] [role="option"]'),
     ];
     const seen = new Set();
-    const out = [];
+    const scoped = [];
+    const global = [];
     for (const n of nodes) {
       if (!isVisible(n) || seen.has(n)) continue;
       const text = cleaned(n);
       if (!text || /^(loading|searching|no (options|matches)|type to search)/i.test(text)) continue;
       seen.add(n);
-      out.push({ el: n, text });
+      const item = { el: n, text };
+      let inScope = false;
+      if (root && root.contains(n)) inScope = true;
+      if (!inScope && listboxIds.size) {
+        const list = n.closest('[role="listbox"], [data-automation-id*="prompt"], [id]');
+        if (list && list.id && listboxIds.has(list.id)) inScope = true;
+      }
+      // Active popup often portals outside the field — keep rows that share the open overlay
+      // near this multiselect, but never mix phone-code rows into a LinkedIn source search.
+      if (!inScope) {
+        const popup = n.closest('[data-automation-id*="promptDropDown"], [data-automation-id*="popup"], [class*="wd-popup"]');
+        if (popup && isVisible(popup) && root) {
+          // Still allow portal options when searching; filtered later for hear-about.
+          inScope = true;
+        }
+      }
+      (inScope ? scoped : global).push(item);
     }
-    return out;
+    return scoped.length ? scoped : global;
   }
 
-  function pickOption(options, desiredText) {
+  function pickOption(options, desiredText, opts) {
     const target = String(desiredText || "")
       .toLowerCase()
       .trim();
     if (!target || !options.length) return null;
-    const usable = (t) => t && !/^https?:\/\//i.test(t);
+    const hearAbout = Boolean(opts && opts.hearAbout);
+    const usable = (t) => {
+      if (!t || /^https?:\/\//i.test(t)) return false;
+      // Never let dial-code leftovers satisfy a LinkedIn / source search.
+      if (hearAbout && looksLikePhoneCodeOption(t)) return false;
+      return true;
+    };
     const norm = (t) => t.toLowerCase().trim();
-    // LinkedIn source: prefer the first LinkedIn-* row after typeahead (user: type LinkedIn,
-    // Enter, click first match) — leidos/palo/entrust/myhrabc 20261201T191xxxZ.
-    if (/^linkedin$/i.test(target)) {
+    // LinkedIn source: ONLY LinkedIn-* rows (leidos 20261201T201449Z: first-row fallback
+    // clicked "Poland (+48)" from an open phone-code menu).
+    if (/^linkedin$/i.test(target) || hearAbout) {
       const linkedInRows = options.filter((o) => usable(o.text) && /linkedin/i.test(o.text));
       if (linkedInRows.length) return linkedInRows[0];
-      // After filtering to LinkedIn, Workday may still list only LinkedIn-* — if the list is
-      // the typeahead result set, take the first visible row.
-      const first = options.find((o) => usable(o.text));
-      if (first) return first;
+      if (/^linkedin$/i.test(target)) return null;
     }
     return (
       options.find((o) => usable(o.text) && norm(o.text) === target) ||
@@ -155,21 +219,32 @@
     );
   }
 
+  function workdaySelectedChips(anchor) {
+    const root = workdayPromptRoot(anchor) || document;
+    return [
+      ...root.querySelectorAll(
+        '[data-automation-id="selectedItem"], [data-automation-id="promptSelectedItem"], [data-automation-id="menuItemSelected"]'
+      ),
+    ]
+      .map(cleaned)
+      .filter(Boolean);
+  }
+
   function displayLooksCommitted(el, desiredText) {
     if (!el) return false;
     const want = String(desiredText || "")
       .toLowerCase()
       .trim();
-    // Workday selectedItem chips
-    const selected = [
-      ...document.querySelectorAll('[data-automation-id="selectedItem"], [data-automation-id="promptSelectedItem"]'),
-    ]
-      .map(cleaned)
-      .filter(Boolean);
+    const selected = workdaySelectedChips(el);
     if (selected.some((t) => /linkedin/i.test(want) && /linkedin/i.test(t) && !/^https?:/i.test(t))) {
       return true;
     }
     if (selected.some((t) => t.toLowerCase() === want || t.toLowerCase().includes(want))) return true;
+    // Workday multiselect Search box keeps the filter text in .value after typing — that is
+    // NOT a commit (leidos 20261201T201449Z: value="LinkedIn" while promptSelectionLabel empty).
+    if (looksLikeWorkdayPrompt(el) || (el.getAttribute && el.getAttribute("data-automation-id") === "searchBox")) {
+      return false;
+    }
     const v = String(el.value || "").trim();
     if (v && (v.toLowerCase() === want || (/linkedin/i.test(want) && /linkedin/i.test(v) && !/^https?:/i.test(v)))) {
       return true;
@@ -177,15 +252,88 @@
     return false;
   }
 
+  /** Close leftover Workday listboxes / prompts so the next field does not click their options. */
+  function dismissOpenWorkdayMenus(exceptEl) {
+    const escTargets = new Set();
+    if (exceptEl) escTargets.add(exceptEl);
+    for (const el of document.querySelectorAll(
+      '[data-automation-id="searchBox"], [data-uxi-widget-type="selectinput"], button[aria-haspopup="listbox"][aria-expanded="true"], [role="combobox"][aria-expanded="true"]'
+    )) {
+      escTargets.add(el);
+    }
+    for (const el of escTargets) {
+      try {
+        dispatchKey(el, "Escape");
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          code: "Escape",
+          keyCode: 27,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+        })
+      );
+    } catch {
+      /* ignore */
+    }
+    // Blur active search so "Expanded" prompt chrome collapses.
+    try {
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async function pressWorkdaySearchEnter(element) {
+    // 1) Real Enter on the search input (enterkeyhint=search).
+    dispatchKey(element, "Enter");
+    await sleep(80);
+    // Some Workday builds listen on keydown only with keyCode.
+    try {
+      element.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          code: "Enter",
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+        })
+      );
+    } catch {
+      /* ignore */
+    }
+    // 2) Click the magnifying-glass promptSearchButton when present.
+    const root = workdayPromptRoot(element) || (element.closest && element.closest("div")) || document;
+    const searchBtn =
+      (root.querySelector &&
+        root.querySelector(
+          '[data-automation-id="promptSearchButton"], [data-uxi-selectinputicon-type="promptSearchButton"]'
+        )) ||
+      null;
+    if (searchBtn && isVisible(searchBtn)) {
+      console.info("[Auto Fill][async-typeahead] clicking promptSearchButton");
+      simulateClick(searchBtn);
+      await sleep(200);
+    }
+  }
+
   /**
-   * Async typeahead: type → optional Enter (trigger network) → wait for options → click match.
+   * Async typeahead: type → Enter (trigger network) → wait for options → click match.
    * Returns true if committed, false if attempted and failed, null if not applicable (caller continues).
    */
   async function fillAsyncTypeahead(element, desiredText, opts) {
     const options = opts || {};
     const forceEnter = options.pressEnter !== false;
     const label = fieldLabelNear(element);
-    const hearAbout = isHearAboutLabel(label);
+    const hearAbout = isHearAboutLabel(label) || Boolean(options.force && /linkedin/i.test(String(desiredText || "")));
     const workdayPrompt = looksLikeWorkdayPrompt(element) || (isWorkdayHost() && hearAbout);
     // Do NOT treat every aria-autocomplete=list as async typeahead — SmartRecruiters City
     // (and similar location widgets) match that attribute and burned ~17s per pass with no
@@ -204,6 +352,10 @@
       `[Auto Fill][async-typeahead] start desired="${desiredText}" hearAbout=${hearAbout} workdayPrompt=${workdayPrompt} label="${label.slice(0, 80)}"`
     );
 
+    // Close other Workday menus first so we don't click Poland (+48) from phone code.
+    dismissOpenWorkdayMenus(element);
+    await sleep(120);
+
     try {
       element.scrollIntoView({ block: "center", inline: "nearest" });
     } catch {
@@ -221,48 +373,52 @@
     nativeSet(element, "");
     await sleep(80);
     nativeSet(element, String(desiredText).trim());
-    await sleep(workdayPrompt || hearAbout ? 350 : 200);
+    await sleep(workdayPrompt || hearAbout ? 400 : 200);
 
     if (forceEnter) {
-      dispatchKey(element, "Enter");
-      await sleep(workdayPrompt ? 500 : 250);
+      console.info(`[Auto Fill][async-typeahead] pressing Enter for "${desiredText}"`);
+      await pressWorkdaySearchEnter(element);
+      await sleep(workdayPrompt || hearAbout ? 550 : 250);
     }
 
     let match = null;
-    const maxPolls = workdayPrompt || hearAbout ? 25 : 15;
+    const maxPolls = workdayPrompt || hearAbout ? 30 : 15;
     const pollMs = workdayPrompt || hearAbout ? 180 : 120;
     for (let i = 0; i < maxPolls && !match; i++) {
       await sleep(pollMs);
-      match = pickOption(collectPromptOptions(), desiredText);
-      if (!match && i === 8 && !forceEnter) {
-        dispatchKey(element, "Enter");
+      match = pickOption(collectPromptOptions(element), desiredText, { hearAbout });
+      if (!match && (i === 4 || i === 10) && forceEnter) {
+        console.info(`[Auto Fill][async-typeahead] re-press Enter (poll ${i})`);
+        await pressWorkdaySearchEnter(element);
       }
       if (!match && i === 5) {
-        // Some Workday prompts need another input event to refetch
         element.dispatchEvent(new Event("input", { bubbles: true }));
       }
     }
 
     if (!match) {
       console.info(`[Auto Fill][async-typeahead] no options matched "${desiredText}" after poll`);
-      dispatchKey(element, "Escape");
+      dismissOpenWorkdayMenus(element);
       return false;
     }
 
     console.info(`[Auto Fill][async-typeahead] clicking option "${match.text}"`);
     simulateClick(match.el);
-    await sleep(350);
+    await sleep(400);
 
-    if (displayLooksCommitted(element, desiredText) || /linkedin/i.test(match.text)) {
+    if (displayLooksCommitted(element, desiredText) || (hearAbout && /linkedin/i.test(match.text))) {
       console.info(`[Auto Fill][async-typeahead] COMMITTED via "${match.text}"`);
+      dismissOpenWorkdayMenus(element);
       return true;
     }
 
     // One retry click
     simulateClick(match.el);
     await sleep(300);
-    const ok = displayLooksCommitted(element, desiredText) || /linkedin/i.test(match.text);
+    const ok =
+      displayLooksCommitted(element, desiredText) || (hearAbout && /linkedin/i.test(match.text));
     console.info(`[Auto Fill][async-typeahead] ${ok ? "COMMITTED" : "FAILED"} after retry`);
+    dismissOpenWorkdayMenus(element);
     return ok;
   }
 
@@ -316,10 +472,11 @@
   }
 
   window.__afWidgets = {
-    __version: "2",
+    __version: "3",
     fillAsyncTypeahead,
     waitForWorkdayReady,
     collectPromptOptions,
     looksLikeWorkdayPrompt,
+    dismissOpenWorkdayMenus,
   };
 })();

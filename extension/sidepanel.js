@@ -9354,7 +9354,17 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       const inDialog =
         element.closest && element.closest('[role="dialog"], [data-evergreen-dialog], [aria-modal="true"]');
       if (!inDialog) {
-        element.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        if (
+          window.__afWidgets &&
+          typeof window.__afWidgets.dismissOpenWorkdayMenus === "function" &&
+          /(^|\.)myworkdayjobs\.com$|(^|\.)myworkday\.com$/i.test(location.hostname || "")
+        ) {
+          window.__afWidgets.dismissOpenWorkdayMenus(element);
+        } else {
+          element.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
+          );
+        }
       }
       try {
         element.blur();
@@ -12758,22 +12768,10 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       ) {
         optionLabels = smartRecruitersOptionsForLabel(label) || smartRecruitersOptionsForLabel(ownLabel) || [];
       }
-      if (!optionLabels.length) {
-        optionLabels = await discoverComboboxOptions(element);
-      }
-      // SmartRecruiters select: definition has LinkedIn/… even when DOM discovery returns [].
-      if (
-        !optionLabels.length &&
-        typeof smartRecruitersOptionsForLabel === "function"
-      ) {
-        optionLabels = smartRecruitersOptionsForLabel(label) || [];
-      }
-      console.info(`[Auto Fill][combobox-discovery] "${label}" -> ${optionLabels.length} option(s) found`);
+      // Workday "How Did You Hear" is a Search typeahead — do NOT open/discover first (leaves
+      // menus Expanded and pollutes options with phone-code rows). Type LinkedIn → Enter →
+      // first LinkedIn-* chip (leidos 20261201T201449Z: typed LinkedIn, clicked Poland (+48)).
       if (detectCategory(label) === "hear_about" || detectCategory(ownLabel) === "hear_about") {
-        // Workday source is a typeahead: opening without a query only shows a couple of
-        // unrelated rows (Agency|College / Career Site|Event). Type "LinkedIn" → Enter →
-        // click the first LinkedIn-* option (leidos/palo/entrust/myhrabc 20261201T191xxxZ).
-        // Prefer async typeahead BEFORE a discovery-list pick — list without a query is wrong.
         try {
           if (element.removeAttribute) element.removeAttribute("data-af-hear-about-tried");
         } catch {
@@ -12785,19 +12783,21 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           typeof window.__afWidgets.fillAsyncTypeahead === "function"
         ) {
           hearOk =
-            (await window.__afWidgets.fillAsyncTypeahead(element, "LinkedIn", { force: true })) ===
-            true;
+            (await window.__afWidgets.fillAsyncTypeahead(element, "LinkedIn", {
+              force: true,
+              pressEnter: true,
+            })) === true;
         }
         if (!hearOk) {
           hearOk = (await fillReactSelectByClick(element, "LinkedIn")) === true;
         }
-        if (!hearOk) {
-          const linkedIn =
-            optionLabels.find((t) => /^linkedin$/i.test(String(t).trim())) ||
-            optionLabels.find((t) => /linkedin/i.test(String(t)));
-          if (linkedIn) hearOk = (await fillReactSelectByClick(element, linkedIn)) === true;
-        }
         if (hearOk) {
+          if (
+            window.__afWidgets &&
+            typeof window.__afWidgets.dismissOpenWorkdayMenus === "function"
+          ) {
+            window.__afWidgets.dismissOpenWorkdayMenus(element);
+          }
           filled.push({
             label,
             value: reactSelectDisplayValue(element) || "LinkedIn",
@@ -12805,7 +12805,6 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           });
           continue;
         }
-        // Do not hand GPT the unfiltered 2-row Workday prompt list (entrust → "Other").
         unmatched.push({
           idx: stampIdx(element, label),
           label,
@@ -12815,6 +12814,17 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         });
         continue;
       }
+      if (!optionLabels.length) {
+        optionLabels = await discoverComboboxOptions(element);
+      }
+      // SmartRecruiters select: definition has LinkedIn/… even when DOM discovery returns [].
+      if (
+        !optionLabels.length &&
+        typeof smartRecruitersOptionsForLabel === "function"
+      ) {
+        optionLabels = smartRecruitersOptionsForLabel(label) || [];
+      }
+      console.info(`[Auto Fill][combobox-discovery] "${label}" -> ${optionLabels.length} option(s) found`);
       if (optionLabels.length === 1 && (await fillSingle(element, optionLabels[0]))) {
         filled.push({ label, value: optionLabels[0], source: "only-option" });
         continue;
@@ -13213,6 +13223,15 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     // instead keep Submit disabled until it is ticked (Playrix), so skip only real opt-ins
     // here and let shouldAutoCheckLoneCheckbox decide.
     if (isOptionalOptInConsent(label)) continue;
+    // Workday "I have a preferred name" is an optional reveal checkbox — never QA-fill it
+    // with the first name (leidos 20261201T201449Z).
+    if (
+      /\bi have a preferred name\b/i.test(label) ||
+      (typeof isRequiredField === "function" && !isRequiredField(element, element) && /preferred\s+name/i.test(label))
+    ) {
+      console.info(`[Auto Fill] skip optional checkbox "${label}"`);
+      continue;
+    }
     if (
       isConsentField(label) &&
       typeof isRequiredField === "function" &&
@@ -13377,6 +13396,15 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
     await new Promise((resolve) => setTimeout(resolve, 600));
+  }
+
+  // Leave no Workday listboxes Expanded after the run (leidos 20261201T201449Z).
+  if (
+    window.__afWidgets &&
+    typeof window.__afWidgets.dismissOpenWorkdayMenus === "function" &&
+    /(^|\.)myworkdayjobs\.com$|(^|\.)myworkday\.com$/i.test(location.hostname || "")
+  ) {
+    window.__afWidgets.dismissOpenWorkdayMenus(null);
   }
 
   console.info(`[Auto Fill][summary] filled=${filled.length} unmatched=${unmatched.length}`);
