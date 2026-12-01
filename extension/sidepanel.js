@@ -5481,6 +5481,51 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     return false;
   }
 
+  // Workday "Voivodeship / Province" / State listbox — candidates to try against option text.
+  // myhrabc 20261201T191135Z + sonoco 20261201T191207Z left "Select One" as already-set.
+  function resolveProvinceFillCandidates(p) {
+    const c = (p && p.contact) || {};
+    const out = [];
+    const push = (v) => {
+      const t = String(v || "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!t || out.some((x) => x.toLowerCase() === t.toLowerCase())) return;
+      out.push(t);
+    };
+    push(c.state);
+    // "Warsaw, Masovian Voivodeship, Poland" / "Warsaw, Mazowieckie, Poland"
+    const loc = String(c.location || "").trim();
+    if (loc && loc.includes(",")) {
+      const parts = loc.split(",").map((s) => s.trim()).filter(Boolean);
+      if (parts.length >= 2) push(parts[1]);
+      if (parts.length >= 3) push(parts[parts.length - 2]);
+    }
+    const city = String(c.city || "").toLowerCase().trim();
+    const country = String(c.country || "").toLowerCase().trim();
+    if ((/poland|polska/.test(country) || /warsaw|warszawa/.test(city)) && /warsaw|warszawa/.test(city || loc.toLowerCase())) {
+      for (const alias of [
+        "Mazowieckie",
+        "Masovian",
+        "Masovia",
+        "Mazovia",
+        "Masovian Voivodeship",
+        "Mazowieckie Voivodeship",
+        "woj. mazowieckie",
+      ]) {
+        push(alias);
+      }
+    }
+    return out;
+  }
+
+  function isProvinceRegionLabel(text) {
+    const t = String(text || "").trim();
+    return /^(state|province|region|county|voivodeship)(\s*\/\s*(state|province|region|county|voivodeship))?\s*$/i.test(
+      t
+    );
+  }
+
   const STRUCTURED_PATTERNS = [
     { re: /^(retype\s+)?e-?mail(\s*address)?\s*$/i, get: (p) => p.contact.email },
     // Negative lookahead excludes "Country Phone Code"/"Phone Device Type"/"Phone Extension" -
@@ -5576,7 +5621,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     // text, falling through to the old safe behavior (QA bank / manual) for those.
     {
       re: /^(state|province|region|county|voivodeship)(\s*\/\s*(state|province|region|county|voivodeship))?\s*$/i,
-      get: (p) => p.contact.state,
+      // Prefer contact.state; also region from location / Warsaw→Mazowieckie aliases
+      // (myhrabc Workday "Voivodeship / Province" stayed Select One — 20261201T191135Z).
+      get: (p) => resolveProvinceFillCandidates(p)[0] || null,
     },
     // Excludes "Country Phone Code" - confirmed live, that field starts with "Country" too and,
     // once excluded from the phone pattern above, would otherwise fall through and get filled
@@ -12579,6 +12626,49 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         continue;
       }
     }
+    // Workday Voivodeship / Province (address--countryRegion): same Select One listbox shape
+    // as Phone Device Type. myhrabc 20261201T191135Z marked it already-set and never opened it.
+    if (
+      looksLikeComboboxPick(element) &&
+      !comboboxHasDisplayValue(element) &&
+      (isProvinceRegionLabel(ownLabel) ||
+        /voivodeship|countryRegion/i.test(`${ownLabel} ${element.id || ""} ${element.name || ""}`))
+    ) {
+      const provincePicks = resolveProvinceFillCandidates(profile);
+      let provinceDone = false;
+      for (const pick of provincePicks) {
+        if ((await fillReactSelectByClick(element, pick)) === true) {
+          filled.push({
+            label,
+            value: reactSelectDisplayValue(element) || pick,
+            source: "profile",
+          });
+          provinceDone = true;
+          break;
+        }
+      }
+      if (!provinceDone && provincePicks.length) {
+        const optionLabels = await discoverComboboxOptions(element);
+        const match =
+          optionLabels.find((o) =>
+            provincePicks.some(
+              (p) => String(o).toLowerCase() === String(p).toLowerCase()
+            )
+          ) ||
+          optionLabels.find((o) =>
+            provincePicks.some(
+              (p) =>
+                String(o).toLowerCase().includes(String(p).toLowerCase()) ||
+                String(p).toLowerCase().includes(String(o).toLowerCase())
+            )
+          );
+        if (match && (await fillReactSelectByClick(element, match)) === true) {
+          filled.push({ label, value: reactSelectDisplayValue(element) || match, source: "profile" });
+          provinceDone = true;
+        }
+      }
+      if (provinceDone) continue;
+    }
 
     // Required native <select>: one real option → pick it; several → stamp for AI option-pick.
     if (tag === "select" && isRequiredField(element, host)) {
@@ -12936,7 +13026,14 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     if (!element.isConnected || !isSuccessFactorsPicklist(element) || element.disabled) continue;
     const label = labelForElement(element, host);
     const ownLabel = normalizeLabel(resolveOwnLabel(element, host));
-    if (!/^(state|province)\b/i.test(ownLabel) && !/^state\/province$/i.test(label)) continue;
+    if (
+      !isProvinceRegionLabel(ownLabel) &&
+      !/^(state|province)\b/i.test(ownLabel) &&
+      !/^state\/province$/i.test(label) &&
+      !/voivodeship/i.test(ownLabel)
+    ) {
+      continue;
+    }
     if (filled.some((f) => f.label === label)) continue;
     const structured = matchStructuredField(ownLabel, element);
     if (!structured.value) continue;
@@ -16388,6 +16485,42 @@ function captureSampleInPage(profile, qaBank) {
     return exp.find((e) => !e.end_date || /present|current/i.test(e.end_date)) || exp[0] || null;
   }
 
+  // Kept in sync with runAutofillInPage — Workday Voivodeship / Province candidates.
+  function resolveProvinceFillCandidates(p) {
+    const c = (p && p.contact) || {};
+    const out = [];
+    const push = (v) => {
+      const t = String(v || "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!t || out.some((x) => x.toLowerCase() === t.toLowerCase())) return;
+      out.push(t);
+    };
+    push(c.state);
+    const loc = String(c.location || "").trim();
+    if (loc && loc.includes(",")) {
+      const parts = loc.split(",").map((s) => s.trim()).filter(Boolean);
+      if (parts.length >= 2) push(parts[1]);
+      if (parts.length >= 3) push(parts[parts.length - 2]);
+    }
+    const city = String(c.city || "").toLowerCase().trim();
+    const country = String(c.country || "").toLowerCase().trim();
+    if ((/poland|polska/.test(country) || /warsaw|warszawa/.test(city)) && /warsaw|warszawa/.test(city || loc.toLowerCase())) {
+      for (const alias of [
+        "Mazowieckie",
+        "Masovian",
+        "Masovia",
+        "Mazovia",
+        "Masovian Voivodeship",
+        "Mazowieckie Voivodeship",
+        "woj. mazowieckie",
+      ]) {
+        push(alias);
+      }
+    }
+    return out;
+  }
+
   const STRUCTURED_PATTERNS = [
     { re: /^(retype\s+)?e-?mail(\s*address)?\s*$/i, get: (p) => p.contact.email },
     // Kept in sync with runAutofillInPage's negative-lookahead version - excludes "Country
@@ -16456,7 +16589,9 @@ function captureSampleInPage(profile, qaBank) {
     // text, falling through to the old safe behavior (QA bank / manual) for those.
     {
       re: /^(state|province|region|county|voivodeship)(\s*\/\s*(state|province|region|county|voivodeship))?\s*$/i,
-      get: (p) => p.contact.state,
+      // Prefer contact.state; also region from location / Warsaw→Mazowieckie aliases
+      // (myhrabc Workday "Voivodeship / Province" stayed Select One — 20261201T191135Z).
+      get: (p) => resolveProvinceFillCandidates(p)[0] || null,
     },
     // Excludes "Country Phone Code" - confirmed live, that field starts with "Country" too and,
     // once excluded from the phone pattern above, would otherwise fall through and get filled
