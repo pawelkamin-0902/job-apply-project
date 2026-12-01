@@ -1474,11 +1474,17 @@ function isRadioCheckboxGroupInput(el) {
   if (!el || !el.name) return false;
   const t = (el.type || "").toLowerCase();
   if (t !== "radio" && t !== "checkbox") return false;
-  const group = el.closest && el.closest('fieldset[role="radiogroup"], [role="radiogroup"]');
+  // Workable hides native radios/checkboxes (aria-hidden + tabindex=-1) and paints
+  // div[role=radio|checkbox] instead. Radiogroups already had this bypass; apply.workable.com
+  // "Select all that apply" skills use role="group" + data-ui="QA_*" with unique names
+  // (apply-workable-com-20261201T182203Z: groups=0, 15 unchecked boxes).
+  const group =
+    (el.closest &&
+      el.closest(
+        'fieldset[role="radiogroup"], [role="radiogroup"], [role="group"][aria-labelledby], [role="group"][data-ui^="QA_"]'
+      )) ||
+    null;
   if (!group) return isVisible(el);
-  // Workable hides native radios (aria-hidden on the <input>) and renders div[role="radio"]
-  // buttons instead — confirmed live on jobs.workable.com: seven required Yes/No screening
-  // questions were invisible to detection (groups=0) because isVisible rejected every input.
   const gs = getComputedStyle(group);
   if (gs.display === "none" || gs.visibility === "hidden") return false;
   const rect = group.getBoundingClientRect();
@@ -1775,7 +1781,9 @@ function collectRadioCheckboxGroups() {
           }
         }
         if (!optionLabel && el.id) {
-          const workableOpt = document.getElementById(`radio_label_${el.id}`);
+          const workableOpt =
+            document.getElementById(`radio_label_${el.id}`) ||
+            document.getElementById(`checkbox_label_${el.id}`);
           if (workableOpt && cleanedText(workableOpt)) optionLabel = cleanedText(workableOpt);
         }
         // UKG custom radios: visible "Yes"/"No" in `.radio-module_selector-label`, while
@@ -1806,21 +1814,27 @@ function collectRadioCheckboxGroups() {
   // `name` (the option text, e.g. name="LinkedIn") inside one <fieldset>. The shared-name loop
   // above never groups them (els.length < 2), so they used to surface as 11 lone checkboxes
   // asking for manual input — confirmed live jobs.ashbyhq.com 20260813T092428Z.
-  groups.push(...collectFieldsetUniqueNameCheckboxGroups(claimed));
+  // Workable QA "Select all that apply" uses the same unique-name pattern inside role="group"
+  // (apply-workable-com-20261201T182203Z).
+  groups.push(...collectUniqueNameCheckboxGroups(claimed));
   return { groups, claimed };
 }
 
-function collectFieldsetUniqueNameCheckboxGroups(claimed) {
+function collectUniqueNameCheckboxGroups(claimed) {
   const groups = [];
-  for (const fieldset of document.querySelectorAll("fieldset")) {
-    const boxes = [...fieldset.querySelectorAll('input[type="checkbox"]')].filter((el) => {
+  const containers = [
+    ...document.querySelectorAll("fieldset"),
+    ...document.querySelectorAll('[role="group"][aria-labelledby], [role="group"][data-ui^="QA_"]'),
+  ];
+  for (const container of containers) {
+    const boxes = [...container.querySelectorAll('input[type="checkbox"]')].filter((el) => {
       if (claimed.has(el)) return false;
       return isRadioCheckboxGroupInput(el);
     });
     if (boxes.length < 2) continue;
     const names = new Set(boxes.map((el) => el.name).filter(Boolean));
     if (names.size < 2) continue;
-    const other = [...fieldset.querySelectorAll("input, select, textarea")].filter((el) => {
+    const other = [...container.querySelectorAll("input, select, textarea")].filter((el) => {
       if (boxes.includes(el)) return false;
       const t = (el.type || "").toLowerCase();
       return t !== "hidden" && t !== "submit" && t !== "button";
@@ -1828,23 +1842,49 @@ function collectFieldsetUniqueNameCheckboxGroups(claimed) {
     if (other.length) continue;
     const optionIds = new Set(boxes.map((o) => o.id).filter(Boolean));
     const optionTexts = new Set(
-      boxes.map((el) => (resolveOwnLabel(el) || el.name || "").trim().toLowerCase()).filter(Boolean)
+      boxes
+        .map((el) => {
+          const byId =
+            (el.id &&
+              (document.getElementById(`checkbox_label_${el.id}`) ||
+                document.getElementById(`radio_label_${el.id}`))) ||
+            null;
+          return cleanedText(byId) || resolveOwnLabel(el) || el.name || "";
+        })
+        .map((t) => String(t).trim().toLowerCase())
+        .filter(Boolean)
     );
-    const candidate = [...fieldset.querySelectorAll("label")].find((l) => {
-      const forId = l.getAttribute("for");
-      if (forId && optionIds.has(forId)) return false;
-      const t = cleanedText(l);
-      if (!t || optionTexts.has(t.toLowerCase())) return false;
-      return true;
-    });
-    if (!candidate || !cleanedText(candidate)) continue;
+    let groupLabel = null;
+    const labelledby = container.getAttribute && container.getAttribute("aria-labelledby");
+    if (labelledby) {
+      const labEl = document.getElementById(labelledby.split(/\s+/)[0]);
+      if (labEl && cleanedText(labEl)) groupLabel = cleanedText(labEl);
+    }
+    if (!groupLabel) {
+      const candidate = [...container.querySelectorAll("label")].find((l) => {
+        const forId = l.getAttribute("for");
+        if (forId && optionIds.has(forId)) return false;
+        const t = cleanedText(l);
+        if (!t || optionTexts.has(t.toLowerCase())) return false;
+        return true;
+      });
+      if (candidate && cleanedText(candidate)) groupLabel = cleanedText(candidate);
+    }
+    if (!groupLabel) continue;
     groups.push({
       kind: "checkbox-group",
-      label: normalizeLabel(cleanedText(candidate)),
-      options: boxes.map((el) => ({
-        element: el,
-        optionLabel: normalizeLabel(resolveOwnLabel(el) || el.name || ""),
-      })),
+      label: normalizeLabel(groupLabel),
+      options: boxes.map((el) => {
+        let optionLabel = "";
+        if (el.id) {
+          const byId =
+            document.getElementById(`checkbox_label_${el.id}`) ||
+            document.getElementById(`radio_label_${el.id}`);
+          if (byId && cleanedText(byId)) optionLabel = cleanedText(byId);
+        }
+        if (!optionLabel) optionLabel = resolveOwnLabel(el) || el.name || "";
+        return { element: el, optionLabel: normalizeLabel(optionLabel) };
+      }),
     });
     boxes.forEach((el) => claimed.add(el));
   }

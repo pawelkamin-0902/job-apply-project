@@ -6585,6 +6585,12 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         el.closest(
           ".radio-module_selector__tTwv3, .checkbox-module_selector__iBN7W, [class*='radio-module_selector'], [class*='checkbox-module_selector']"
         );
+      // Workable custom checkbox: aria-hidden input under div[role=checkbox] inside label[data-checked]
+      // (apply-workable-com-20261201T182203Z skills "Select all that apply").
+      const workableBox =
+        el.closest &&
+        (el.closest('[role="checkbox"]') ||
+          el.closest('label[data-checked], label[aria-labelledby*="_label"]'));
       if (ukgSel) {
         try {
           if (typeof simulateClick === "function") simulateClick(ukgSel);
@@ -6593,6 +6599,28 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           /* ignore */
         }
         if (!el.checked) nativeSetChecked(el, true);
+      } else if (workableBox) {
+        try {
+          if (typeof simulateClick === "function") simulateClick(workableBox);
+          else workableBox.click();
+        } catch {
+          try {
+            workableBox.click();
+          } catch {
+            /* ignore */
+          }
+        }
+        if (!el.checked) {
+          const lab = el.closest && el.closest("label");
+          if (lab && lab !== workableBox) {
+            try {
+              lab.click();
+            } catch {
+              /* ignore */
+            }
+          }
+          if (!el.checked) nativeSetChecked(el, true);
+        }
       } else {
         // Comeet (and similar) zero-size styled radios: Angular binds via the visible
         // label/option-title click, not a programmatic `.checked` write. Prefer the label.
@@ -10898,6 +10926,72 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     return null;
   }
 
+  // Flatten profile.skills (list or categorized object) + resume blurb for multi-select matching.
+  function profileSkillTokens() {
+    const out = [];
+    const push = (s) => {
+      const t = String(s || "")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (t && t.length < 80) out.push(t);
+    };
+    const skills = profile && profile.skills;
+    if (Array.isArray(skills)) skills.forEach(push);
+    else if (skills && typeof skills === "object") {
+      for (const v of Object.values(skills)) {
+        if (Array.isArray(v)) v.forEach(push);
+        else push(v);
+      }
+    }
+    const blob = JSON.stringify((profile && profile.experience) || []).toLowerCase();
+    return { tokens: out, blob };
+  }
+
+  function optionMatchesProfileSkill(optionLabel, skillCtx) {
+    const opt = String(optionLabel || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!opt || /^(other|other \(please specify\)|none of the above|n\/?a)$/i.test(opt)) return false;
+    const optLow = opt.toLowerCase();
+    const optCore = optLow
+      .replace(/\s*\(.*?\)\s*/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const hasAws =
+      skillCtx.tokens.some((sk) => /\baws\b|amazon web services/i.test(sk)) ||
+      /\baws\b/.test(skillCtx.blob);
+    // Profile lists bare "AWS" while Workable options are "Amazon S3" / "AWS Glue" / …
+    if (hasAws && /^(amazon|aws)\b/i.test(optCore)) return true;
+    for (const sk of skillCtx.tokens) {
+      const skLow = sk.toLowerCase();
+      if (optLow === skLow || optCore === skLow) return true;
+      if (optLow.includes(skLow) || skLow.includes(optCore)) return true;
+      // "Apache Spark / PySpark" ↔ "Apache Spark"; "Amazon S3" ↔ "S3"
+      const parts = optCore.split(/\s*\/\s*|\s*,\s*/).map((p) => p.trim()).filter(Boolean);
+      if (parts.some((p) => p === skLow || skLow.includes(p) || p.includes(skLow))) return true;
+    }
+    // Soft fallback: option keyword appears in experience bullets (S3, Redshift, Athena, dbt).
+    const keys = optCore
+      .split(/[^a-z0-9+#.]+/i)
+      .map((p) => p.trim())
+      .filter((p) => p.length >= 3 && !/^(and|the|for|with|aws|amazon|apache)$/i.test(p));
+    if (keys.length && keys.every((k) => skillCtx.blob.includes(k.toLowerCase()))) return true;
+    if (keys.some((k) => k.length >= 4 && skillCtx.blob.includes(k.toLowerCase()))) {
+      return keys.some(
+        (k) =>
+          skillCtx.tokens.some((sk) => sk.toLowerCase().includes(k)) ||
+          (k.length >= 5 && skillCtx.blob.includes(k))
+      );
+    }
+    return false;
+  }
+
+  function pickCheckboxOptionsFromProfile(optionLabels) {
+    const skillCtx = profileSkillTokens();
+    if (!skillCtx.tokens.length && !skillCtx.blob) return [];
+    return (optionLabels || []).filter((lab) => optionMatchesProfileSkill(lab, skillCtx));
+  }
+
   // "Do you currently reside in Germany?" / "Are you currently based in Poland?"
   // from profile.contact.country/city — jobs-smartrecruiters-com-20260813T160201Z.
   function inferResideInPlaceYesNo(label) {
@@ -11129,6 +11223,26 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     if (optionLabels.length === 1 && clickGroupOption(group.options, optionLabels[0])) {
       filled.push({ label: group.label, value: optionLabels[0], source: "only-option" });
       continue;
+    }
+    // Workable/Ashby "Select all that apply" skills/tools — tick options that match
+    // profile.skills / experience (apply-workable-com-20261201T182203Z left SQL/Python/AWS empty).
+    if (
+      group.kind === "checkbox-group" &&
+      optionLabels.length >= 3 &&
+      (/select all that apply|which of the following|tools? and frameworks|languages?.{0,40}tools|aws services|technologies|have you (used|worked with)/i.test(
+        group.label || ""
+      ) ||
+        optionLabels.filter((t) => optionMatchesProfileSkill(t, profileSkillTokens())).length >= 2)
+    ) {
+      const picks = pickCheckboxOptionsFromProfile(optionLabels);
+      let any = false;
+      for (const pick of picks) {
+        if (clickGroupOption(group.options, pick)) any = true;
+      }
+      if (any) {
+        filled.push({ label: group.label, value: picks.join(", "), source: "profile" });
+        continue;
+      }
     }
     if (
       detectCategory(group.label) === "reasonable_accommodation" &&
