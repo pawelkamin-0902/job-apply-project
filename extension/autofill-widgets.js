@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  if (window.__afWidgets && window.__afWidgets.__version === "4") return;
+  if (window.__afWidgets && window.__afWidgets.__version === "5") return;
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
@@ -332,82 +332,103 @@
       return true;
     }
 
-    // Hear-about: only one attempt per field per page lifetime (caller may also set this).
-    if (hearAbout && element.getAttribute && element.getAttribute("data-af-hear-about-typed") === "1") {
-      console.info(`[Auto Fill][async-typeahead] skip — LinkedIn already typed once`);
-      return displayLooksCommitted(element, desiredText);
-    }
-
-    console.info(
-      `[Auto Fill][async-typeahead] start desired="${desiredText}" hearAbout=${hearAbout} workdayPrompt=${workdayPrompt} label="${label.slice(0, 80)}"`
-    );
-
-    // Close other Workday menus first so we don't click Poland (+48) from phone code.
-    dismissOpenWorkdayMenus(element);
-    await sleep(100);
-
-    try {
-      element.scrollIntoView({ block: "center", inline: "nearest" });
-    } catch {
-      /* ignore */
-    }
-    simulateClick(element);
-    try {
-      element.focus();
-    } catch {
-      /* ignore */
-    }
-    await sleep(100);
-
-    const want = String(desiredText).trim();
-    // Type ONCE — if the box already shows the query, do not clear/retype
-    // (paloaltonetworks 20261201T202409Z: LinkedIn written ~7 times).
-    if (String(element.value || "").trim().toLowerCase() !== want.toLowerCase()) {
-      nativeSet(element, "");
-      await sleep(40);
-      nativeSet(element, want);
-      await sleep(hearAbout || workdayPrompt ? 350 : 180);
-    }
-    if (hearAbout && element.setAttribute) element.setAttribute("data-af-hear-about-typed", "1");
-
-    if (forceEnter) {
-      console.info(`[Auto Fill][async-typeahead] pressing Enter once for "${desiredText}"`);
-      await pressWorkdaySearchEnter(element, { clickSearchButton: true });
-      await sleep(hearAbout || workdayPrompt ? 600 : 250);
-    }
-
-    let match = null;
-    // Hear-about: short poll, NO re-type / NO re-Enter.
-    const maxPolls = hearAbout ? 12 : workdayPrompt ? 20 : 15;
-    const pollMs = hearAbout || workdayPrompt ? 160 : 120;
-    for (let i = 0; i < maxPolls && !match; i++) {
-      await sleep(pollMs);
-      const opts = collectPromptOptions(element);
-      match = pickOption(opts, desiredText, { hearAbout });
-      // After LinkedIn search, also accept the first non-phone prompt row (user: click first).
-      if (!match && hearAbout && /^linkedin$/i.test(want) && opts.length) {
-        match =
-          opts.find((o) => /linkedin/i.test(o.text) && !looksLikePhoneCodeOption(o.text)) ||
-          opts.find((o) => o.text && !looksLikePhoneCodeOption(o.text)) ||
-          null;
+    // Hear-about LinkedIn: retry if empty is OK, but cap at 2 type attempts total — not ~7
+    // (paloaltonetworks 20261201T202409Z). User: retry when not filled, don't spam.
+    const HEAR_ABOUT_MAX_ATTEMPTS = 2;
+    let hearAttempt = 0;
+    if (hearAbout && element.getAttribute) {
+      hearAttempt = Number(element.getAttribute("data-af-hear-about-attempts") || "0") || 0;
+      if (hearAttempt >= HEAR_ABOUT_MAX_ATTEMPTS) {
+        console.info(
+          `[Auto Fill][async-typeahead] skip — already tried LinkedIn ${hearAttempt}/${HEAR_ABOUT_MAX_ATTEMPTS} times`
+        );
+        return false;
       }
     }
 
-    if (!match) {
-      console.info(`[Auto Fill][async-typeahead] no options matched "${desiredText}" after poll`);
+    const want = String(desiredText).trim();
+    const runOneAttempt = async (attemptNo) => {
+      console.info(
+        `[Auto Fill][async-typeahead] start desired="${desiredText}" attempt=${attemptNo}/${HEAR_ABOUT_MAX_ATTEMPTS} hearAbout=${hearAbout} label="${label.slice(0, 80)}"`
+      );
+
       dismissOpenWorkdayMenus(element);
+      await sleep(100);
+
+      try {
+        element.scrollIntoView({ block: "center", inline: "nearest" });
+      } catch {
+        /* ignore */
+      }
+      simulateClick(element);
+      try {
+        element.focus();
+      } catch {
+        /* ignore */
+      }
+      await sleep(100);
+
+      // Retype only when empty / wrong — if value already equals desired, just Enter.
+      if (String(element.value || "").trim().toLowerCase() !== want.toLowerCase()) {
+        nativeSet(element, "");
+        await sleep(40);
+        nativeSet(element, want);
+        await sleep(hearAbout || workdayPrompt ? 350 : 180);
+      }
+
+      if (forceEnter) {
+        console.info(`[Auto Fill][async-typeahead] pressing Enter for "${desiredText}" (attempt ${attemptNo})`);
+        await pressWorkdaySearchEnter(element, { clickSearchButton: true });
+        await sleep(hearAbout || workdayPrompt ? 600 : 250);
+      }
+
+      let match = null;
+      const maxPolls = hearAbout ? 12 : workdayPrompt ? 20 : 15;
+      const pollMs = hearAbout || workdayPrompt ? 160 : 120;
+      for (let i = 0; i < maxPolls && !match; i++) {
+        await sleep(pollMs);
+        const opts = collectPromptOptions(element);
+        match = pickOption(opts, desiredText, { hearAbout });
+        if (!match && hearAbout && /^linkedin$/i.test(want) && opts.length) {
+          match =
+            opts.find((o) => /linkedin/i.test(o.text) && !looksLikePhoneCodeOption(o.text)) ||
+            opts.find((o) => o.text && !looksLikePhoneCodeOption(o.text)) ||
+            null;
+        }
+      }
+
+      if (!match) {
+        console.info(
+          `[Auto Fill][async-typeahead] no options matched "${desiredText}" (attempt ${attemptNo})`
+        );
+        dismissOpenWorkdayMenus(element);
+        return false;
+      }
+
+      console.info(`[Auto Fill][async-typeahead] clicking option "${match.text}"`);
+      simulateClick(match.el);
+      await sleep(400);
+
+      const ok =
+        displayLooksCommitted(element, desiredText) || (hearAbout && /linkedin/i.test(match.text));
+      console.info(
+        `[Auto Fill][async-typeahead] ${ok ? "COMMITTED" : "FAILED"} via "${match.text}" (attempt ${attemptNo})`
+      );
+      dismissOpenWorkdayMenus(element);
+      return ok;
+    };
+
+    if (hearAbout) {
+      // Up to 2 attempts only when still unfilled after the first.
+      for (let n = hearAttempt + 1; n <= HEAR_ABOUT_MAX_ATTEMPTS; n++) {
+        if (element.setAttribute) element.setAttribute("data-af-hear-about-attempts", String(n));
+        if (await runOneAttempt(n)) return true;
+        if (displayLooksCommitted(element, desiredText)) return true;
+      }
       return false;
     }
 
-    console.info(`[Auto Fill][async-typeahead] clicking option "${match.text}"`);
-    simulateClick(match.el);
-    await sleep(400);
-
-    const ok =
-      displayLooksCommitted(element, desiredText) || (hearAbout && /linkedin/i.test(match.text));
-    console.info(`[Auto Fill][async-typeahead] ${ok ? "COMMITTED" : "FAILED"} via "${match.text}"`);
-    dismissOpenWorkdayMenus(element);
-    return ok;
+    return runOneAttempt(1);
   }
 
   /**
@@ -460,7 +481,7 @@
   }
 
   window.__afWidgets = {
-    __version: "4",
+    __version: "5",
     fillAsyncTypeahead,
     waitForWorkdayReady,
     collectPromptOptions,

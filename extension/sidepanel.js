@@ -8360,17 +8360,18 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       comboboxTrace(element, `skip hear-about LinkedIn already picked -> "${displayAtStart}"`, {});
       return true;
     }
-    if (
-      hearAboutField &&
-      element.getAttribute &&
-      (element.getAttribute("data-af-hear-about-tried") === "1" ||
-        element.getAttribute("data-af-hear-about-typed") === "1")
-    ) {
-      comboboxTrace(element, `skip hear-about already attempted`, { displayAtStart });
-      return Boolean(displayAtStart && !isGenericSelectPlaceholder(displayAtStart));
+    if (hearAboutField && element.getAttribute) {
+      const attempts = Number(element.getAttribute("data-af-hear-about-attempts") || "0") || 0;
+      // Allow async typeahead to run while under the 2-attempt cap; block type-to-filter spam.
+      if (attempts >= 2 && element.getAttribute("data-af-hear-about-tried") === "1") {
+        comboboxTrace(element, `skip hear-about — ${attempts}/2 attempts already used`, {
+          displayAtStart,
+        });
+        return Boolean(displayAtStart && !isGenericSelectPlaceholder(displayAtStart));
+      }
     }
     if (hearAboutField && element.setAttribute) element.setAttribute("data-af-hear-about-tried", "1");
-    // Shared async typeahead (Workday promptOption / hear-about LinkedIn): type ONCE → Enter → pick.
+    // Shared async typeahead: type → Enter → pick (max 2 attempts inside the helper).
     if (window.__afWidgets && typeof window.__afWidgets.fillAsyncTypeahead === "function") {
       const asyncOk = await window.__afWidgets.fillAsyncTypeahead(element, desiredText, {
         force: hearAboutField,
@@ -8381,10 +8382,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         });
         return true;
       }
-      // Hear-about: never fall through to type-to-filter (retypes LinkedIn)
-      // — paloaltonetworks 20261201T202409Z.
+      // Hear-about: don't fall through to type-to-filter (that was the extra spam).
       if (hearAboutField) {
-        comboboxTrace(element, `hear-about async failed — not retrying type-to-filter`, {});
+        comboboxTrace(element, `hear-about async failed after capped retries — stop`, {});
         return false;
       }
     }
@@ -12864,13 +12864,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       ) {
         optionLabels = smartRecruitersOptionsForLabel(label) || smartRecruitersOptionsForLabel(ownLabel) || [];
       }
-      // Workday "How Did You Hear": type LinkedIn ONCE → Enter ONCE → click first match.
-      // paloaltonetworks 20261201T202409Z: async + fillReactSelectByClick + GPT each retyped
-      // LinkedIn (~7 times). One shot only — no fillReactSelectByClick / GPT retry.
+      // Workday "How Did You Hear": type LinkedIn → Enter → click first match.
+      // Retry only if still empty, max 2 attempts total (not ~7 via async+React+GPT).
+      // paloaltonetworks 20261201T202409Z.
       if (detectCategory(label) === "hear_about" || detectCategory(ownLabel) === "hear_about") {
-        if (element.setAttribute) {
-          element.setAttribute("data-af-hear-about-tried", "1");
-        }
+        if (element.setAttribute) element.setAttribute("data-af-hear-about-tried", "1");
         let hearOk = false;
         if (
           window.__afWidgets &&
@@ -12896,7 +12894,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           });
           continue;
         }
-        // Leave unmatched but canGenerate=false and skipQa so GPT does not retype LinkedIn.
+        // Still empty after capped retries — don't hand to GPT (that was attempt 3+).
         unmatched.push({
           idx: stampIdx(element, label),
           label,
@@ -15041,16 +15039,14 @@ async function fillGeneratedAnswersInPage(answers) {
     if (hearAboutField && /linkedin/i.test(displayAtStart) && !/^https?:/i.test(displayAtStart)) {
       return true;
     }
-    if (
-      hearAboutField &&
-      element.getAttribute &&
-      (element.getAttribute("data-af-hear-about-tried") === "1" ||
-        element.getAttribute("data-af-hear-about-typed") === "1")
-    ) {
-      return Boolean(displayAtStart && !isGenericSelectPlaceholder(displayAtStart));
+    if (hearAboutField && element.getAttribute) {
+      const attempts = Number(element.getAttribute("data-af-hear-about-attempts") || "0") || 0;
+      if (attempts >= 2 && element.getAttribute("data-af-hear-about-tried") === "1") {
+        return Boolean(displayAtStart && !isGenericSelectPlaceholder(displayAtStart));
+      }
     }
     if (hearAboutField && element.setAttribute) element.setAttribute("data-af-hear-about-tried", "1");
-    // Shared async typeahead: type LinkedIn ONCE only (paloalto 20261201T202409Z).
+    // Cap at 2 LinkedIn type attempts when still empty (paloalto 20261201T202409Z).
     if (window.__afWidgets && typeof window.__afWidgets.fillAsyncTypeahead === "function") {
       const asyncOk = await window.__afWidgets.fillAsyncTypeahead(element, desiredText, {
         force: hearAboutField,
