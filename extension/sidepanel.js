@@ -11472,17 +11472,22 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       // questions the form happens to render as checkboxes — GPT can choose among them.
       // A 20-item "select all that apply" skills list is not that and stays out of the batch.
       const smallEnum = optionLabels.length >= 2 && optionLabels.length <= 8;
-      const exclusiveNo = optionLabels.some((t) => /^(no|none( of the above)?)$/i.test(String(t).trim()));
+      // Bare Yes/No (or a lone "No") = pick-one. "None of the above" on a skills checklist is
+      // still multi — apply-workable-com-20261201T185238Z AWS services wrongly got multi=false
+      // and GPT answered only "Amazon S3".
+      const exclusiveNo =
+        optionLabels.some((t) => /^(no)$/i.test(String(t).trim())) &&
+        !/select all that apply|which of the following/i.test(group.label || "");
+      const selectAllThatApply = /select all that apply|which of the following/i.test(group.label || "");
       unmatched.push({
         idx,
         label: group.label,
         type: group.kind,
-        canGenerate: yesNoGroup || smallEnum,
-        gptBatchEligible: yesNoGroup || smallEnum,
+        canGenerate: yesNoGroup || smallEnum || selectAllThatApply,
+        gptBatchEligible: yesNoGroup || smallEnum || selectAllThatApply,
         options: optionLabels,
-        // checkbox-group = select-all-that-apply unless it offers a lone No/None, which is
-        // a pick-one question wearing checkboxes (Breezy ETL / REST / years).
-        multi: group.kind === "checkbox-group" && !exclusiveNo,
+        // checkbox-group = select-all-that-apply unless it is a real Yes/No pick-one.
+        multi: group.kind === "checkbox-group" && (selectAllThatApply || !exclusiveNo),
       });
       continue;
     }
@@ -15821,11 +15826,16 @@ async function fillGeneratedAnswersInPage(answers) {
           : [el];
       }
       // Ashby hear-about checkboxes use a unique `name` per option inside one <fieldset>
-      // (jobs.ashbyhq.com 20260813T092428Z). Shared-name lookup only sees the stamped box.
+      // (jobs.ashbyhq.com 20260813T092428Z). Workable "Select all that apply" uses unique
+      // names inside role="group" (apply-workable-com-20261201T185238Z: GPT returned
+      // "SQL, Python, dbt, Airflow" but peers=[stamped SQL] so only SQL got ticked).
       if (peers.length < 2 && el.closest) {
-        const fieldset = el.closest("fieldset");
-        if (fieldset) {
-          const boxed = [...fieldset.querySelectorAll(`input[type="${inputType}"]`)];
+        const scope =
+          el.closest("fieldset") ||
+          el.closest('[role="group"][aria-labelledby], [role="group"][data-ui^="QA_"], [role="group"]') ||
+          el.closest('[role="radiogroup"]');
+        if (scope) {
+          const boxed = [...scope.querySelectorAll(`input[type="${inputType}"]`)];
           if (boxed.length > 1) peers = boxed;
         }
       }
@@ -15833,6 +15843,17 @@ async function fillGeneratedAnswersInPage(answers) {
         if (p.tagName === "SPL-RADIO") {
           const lab = (p.getAttribute("label") || "").trim();
           if (lab) return lab;
+        }
+        // Workable: visible option text is #checkbox_label_{id} / #radio_label_{id}
+        // (aria-labelledby on the control often points at the QUESTION label instead).
+        if (p.id) {
+          const byId =
+            document.getElementById(`checkbox_label_${p.id}`) ||
+            document.getElementById(`radio_label_${p.id}`);
+          if (byId) {
+            const t = (byId.textContent || "").replace(/\s+/g, " ").trim();
+            if (t) return t;
+          }
         }
         // Prefer Zoho lyte-checkbox lt-prop-label / aria-labelledby raw text (aria-hidden
         // option labels), same as collectRadioCheckboxGroups — labelForElement alone often
@@ -15852,15 +15873,18 @@ async function fillGeneratedAnswersInPage(answers) {
         }
         const labelledby = p.getAttribute && p.getAttribute("aria-labelledby");
         if (labelledby) {
-          const raw = labelledby
-            .split(/\s+/)
+          // Prefer option-specific ids; skip the shared question *_label when possible.
+          const ids = labelledby.split(/\s+/).filter(Boolean);
+          const prefer = ids.filter((id) => /^(checkbox|radio)_label_/i.test(id));
+          const use = prefer.length ? prefer : ids;
+          const raw = use
             .map((id) => {
               const node = document.getElementById(id);
               return node ? (node.textContent || "").trim() : "";
             })
             .filter(Boolean)
             .join(" ");
-          if (raw) return raw;
+          if (raw && raw.length < 80) return raw;
         }
         return (typeof labelForElement === "function" ? labelForElement(p, p) : "") || "";
       };
@@ -15900,6 +15924,10 @@ async function fillGeneratedAnswersInPage(answers) {
           peer = peers.find((p) => /^no$/i.test(labelOf(p).trim())) || null;
         }
         if (peer) {
+          const workableBox =
+            peer.closest &&
+            (peer.closest('[role="checkbox"]') ||
+              peer.closest('label[data-checked], label[aria-labelledby*="_label"]'));
           const peerLabel =
             peer.tagName === "SPL-RADIO"
               ? null
@@ -15911,20 +15939,41 @@ async function fillGeneratedAnswersInPage(answers) {
                       return null;
                     }
                   })()) ||
-                (peer.closest && peer.closest("li") && peer.closest("li").querySelector("label.checkboxLabel, label"));
+                (peer.closest && peer.closest("li") && peer.closest("li").querySelector("label.checkboxLabel, label")) ||
+                (peer.closest && peer.closest("label"));
           if (peer.tagName === "SPL-RADIO") peer.click();
-          else if (peerLabel) peerLabel.click();
+          else if (workableBox) {
+            try {
+              if (typeof simulateClick === "function") simulateClick(workableBox);
+              else workableBox.click();
+            } catch {
+              try {
+                workableBox.click();
+              } catch {
+                /* ignore */
+              }
+            }
+            if (!peer.checked && peerLabel && peerLabel !== workableBox) {
+              try {
+                peerLabel.click();
+              } catch {
+                /* ignore */
+              }
+            }
+            if (!peer.checked) nativeSetChecked(peer, true);
+          } else if (peerLabel) peerLabel.click();
           else nativeSetChecked(peer, true);
           picked.push(peer);
           any = true;
         }
       }
-      // Checkboxes that offer a plain "No" / "None of the above" are a pick-one question the
-      // form happens to render as checkboxes (Breezy: "Yes – designed & owned | Yes –
-      // contributed | No"), unlike a real "select all that apply" skills list. Clear anything
-      // else left ticked so the answer can't read as two contradictory ones.
+      // Checkboxes that offer a plain "No" (Yes/No pick-one wearing checkboxes) — clear
+      // siblings. Do NOT treat "None of the above" on a skills multi-select as exclusive
+      // (apply-workable-com-20261201T185238Z AWS services).
       if (inputType === "checkbox" && picked.length === 1) {
-        const exclusive = peers.some((p) => /^(no|none( of the above)?)$/i.test(labelOf(p).trim()));
+        const selectAll = /select all that apply|which of the following/i.test(String(label || ""));
+        const exclusive =
+          !selectAll && peers.some((p) => /^(no)$/i.test(labelOf(p).trim()));
         if (exclusive) {
           for (const p of peers) {
             if (p === picked[0] || !p.checked) continue;
