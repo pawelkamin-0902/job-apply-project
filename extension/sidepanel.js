@@ -6852,11 +6852,17 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       (controlEl && controlEl.closest && controlEl.closest('[role="combobox"]')) || controlEl;
     const want = desiredText.replace(/\s+/g, " ").trim().toLowerCase();
     if (clickEl.getAttribute && clickEl.getAttribute("aria-selected") === "true") return true;
-    const already = (reactSelectDisplayValue(comboEl()) || "")
+    const combo = comboEl();
+    const menuStillOpen =
+      (combo && combo.getAttribute && combo.getAttribute("aria-expanded") === "true") ||
+      (clickEl.getAttribute && clickEl.getAttribute("aria-selected") === "false");
+    const already = (reactSelectDisplayValue(combo) || "")
       .toLowerCase()
       .split(/,\s*/)
       .filter(Boolean);
-    if (want && already.some((p) => p === want)) return true;
+    // UKG Ultimate (apply-ukg-com-20261201T182254Z): typed "Poland" looked committed while
+    // the Country option stayed aria-selected=false — must still click.
+    if (want && already.some((p) => p === want) && !menuStillOpen) return true;
     try {
       if (clickEl.scrollIntoView) clickEl.scrollIntoView({ block: "nearest" });
     } catch {
@@ -7176,32 +7182,111 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       }
     }
 
-    // react-select: open, type exact name, click exact option only.
+    // react-select / UKG Ultimate: open, type exact name, click exact option only.
     const control =
-      (element.closest && element.closest('[class*="__control"]')) || element;
+      (element.closest && element.closest('[class*="__control"], [class*="select-module_select-input-wrapper"], .dropdown-module_reference-wrapper__6alfI')) ||
+      element;
     simulateClick(control);
     element.focus();
     await new Promise((resolve) => setTimeout(resolve, 180));
     nativeSet(element, want);
     await new Promise((resolve) => setTimeout(resolve, 350));
-    const options = [
-      ...document.querySelectorAll(
-        '[class*="__option"], [role="option"], [id*="-option-"]'
-      ),
-    ].filter((node) => {
-      const r = node.getBoundingClientRect();
-      return r.width > 0 && r.height > 0 && !isDisabledComboboxOption(node);
-    });
-    const match =
+
+    const listId = (element.getAttribute && element.getAttribute("aria-controls")) || "";
+    const scopedList = listId ? document.getElementById(listId) : null;
+    const optionSelector =
+      '[class*="__option"], [role="option"], [id*="-option-"], button.menuItem-module_menu-item-button__-RdU7, button[class*="menuItem-module_menu-item-button"]';
+    const collectOptions = () => {
+      const nodes = scopedList
+        ? [...scopedList.querySelectorAll(optionSelector)]
+        : [...document.querySelectorAll(optionSelector)];
+      return nodes.filter((node) => {
+        if (isDisabledComboboxOption(node)) return false;
+        const r = node.getBoundingClientRect();
+        // UKG options can report 0x0 briefly while animating open — still clickable via title.
+        if (r.width > 0 && r.height > 0) return true;
+        return Boolean(node.getAttribute && node.getAttribute("role") === "option");
+      });
+    };
+
+    let options = collectOptions();
+    for (let poll = 0; poll < 8 && !options.length; poll++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      options = collectOptions();
+    }
+    let match =
       options.find((o) => cleanedText(o).toLowerCase() === wantLow) ||
+      options.find((o) => ((o.getAttribute && o.getAttribute("title")) || "").toLowerCase() === wantLow) ||
       options.find((o) => cleanedText(o).toLowerCase().startsWith(wantLow));
     if (match) {
+      // Prefer the real UKG <button role="option"> over a wrapping <li role="presentation">.
+      if (match.getAttribute && match.getAttribute("role") !== "option") {
+        const btn =
+          (match.matches && match.matches('button[role="option"]') && match) ||
+          match.querySelector && match.querySelector('button[role="option"], [role="option"]');
+        if (btn) match = btn;
+      }
       await commitComboboxOption(match, control);
       await new Promise((resolve) => setTimeout(resolve, 200));
+    } else {
+      // Highlighted single match: Enter often commits UKG Ultimate selects.
+      try {
+        element.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Enter",
+            code: "Enter",
+            keyCode: 13,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+        element.dispatchEvent(
+          new KeyboardEvent("keyup", {
+            key: "Enter",
+            code: "Enter",
+            keyCode: 13,
+            bubbles: true,
+            cancelable: true,
+          })
+        );
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      } catch {
+        /* ignore */
+      }
     }
-    const ok = comboboxValueCommitted(element, want) || isReactSelectAlreadySet(element, want);
+
+    // Still open with an exact option → force another click (commitComboboxOption used to
+    // short-circuit on typed display text).
+    if (element.getAttribute && element.getAttribute("aria-expanded") === "true") {
+      options = collectOptions();
+      match =
+        options.find((o) => cleanedText(o).toLowerCase() === wantLow) ||
+        options.find((o) => ((o.getAttribute && o.getAttribute("title")) || "").toLowerCase() === wantLow);
+      if (match) {
+        const clickEl =
+          (match.matches && match.matches('button[role="option"], [role="option"]') && match) ||
+          (match.querySelector && match.querySelector('button[role="option"], [role="option"]')) ||
+          match;
+        try {
+          if (typeof simulateClick === "function") simulateClick(clickEl);
+          clickEl.click();
+        } catch {
+          /* ignore */
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    }
+
+    const closed =
+      !element.getAttribute || element.getAttribute("aria-expanded") !== "true";
+    const ok =
+      (comboboxValueCommitted(element, want) || isReactSelectAlreadySet(element, want)) &&
+      (closed ||
+        ![...document.querySelectorAll('[role="option"][aria-selected="false"]')].some(
+          (o) => cleanedText(o).toLowerCase() === wantLow
+        ));
     console.info(
-      `[Auto Fill][country] force "${want}" -> ${ok ? "ok" : "FAILED"} (display="${reactSelectDisplayValue(element)}")`
+      `[Auto Fill][country] force "${want}" -> ${ok ? "ok" : "FAILED"} (display="${reactSelectDisplayValue(element)}" expanded=${element.getAttribute && element.getAttribute("aria-expanded")})`
     );
     return ok;
   }
@@ -7275,8 +7360,18 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       element &&
       element.closest &&
       element.closest(".select-shell, [class*='__control']");
+    // UKG Ultimate select-module: while aria-expanded=true, `.value` is filter text only
+    // (apply-ukg-com-20261201T182254Z Country "Poland" still showing an unselected option).
+    const ukgSelectFilterOpen =
+      element &&
+      element.getAttribute &&
+      element.getAttribute("role") === "combobox" &&
+      element.getAttribute("aria-expanded") === "true" &&
+      element.closest &&
+      element.closest('[class*="select-module_select"], [data-test-id*="country" i], [id*="q_country"]');
     if (
       !reactSelectFilter &&
+      !ukgSelectFilterOpen &&
       element &&
       (element.tagName === "INPUT" || element.tagName === "TEXTAREA") &&
       String(element.value || "").trim()
@@ -7326,6 +7421,18 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       return true;
     }
     if (isReactSelectAlreadySet(element, desiredText)) return true;
+    // UKG Ultimate Country/etc.: open menu + typed filter is not a commit
+    // (apply-ukg-com-20261201T182254Z).
+    if (
+      element &&
+      element.getAttribute &&
+      element.getAttribute("role") === "combobox" &&
+      element.getAttribute("aria-expanded") === "true" &&
+      element.closest &&
+      element.closest('[class*="select-module_select"], [data-test-id*="country" i], [id*="q_country"]')
+    ) {
+      return false;
+    }
     const display = reactSelectDisplayValue(element);
     if (!display || isGenericSelectPlaceholder(display)) return false;
     if (!desiredText) return true;
@@ -13512,11 +13619,17 @@ async function fillGeneratedAnswersInPage(answers) {
       (controlEl && controlEl.closest && controlEl.closest('[role="combobox"]')) || controlEl;
     const want = desiredText.replace(/\s+/g, " ").trim().toLowerCase();
     if (clickEl.getAttribute && clickEl.getAttribute("aria-selected") === "true") return true;
-    const already = (reactSelectDisplayValue(comboEl()) || "")
+    const combo = comboEl();
+    const menuStillOpen =
+      (combo && combo.getAttribute && combo.getAttribute("aria-expanded") === "true") ||
+      (clickEl.getAttribute && clickEl.getAttribute("aria-selected") === "false");
+    const already = (reactSelectDisplayValue(combo) || "")
       .toLowerCase()
       .split(/,\s*/)
       .filter(Boolean);
-    if (want && already.some((p) => p === want)) return true;
+    // UKG Ultimate (apply-ukg-com-20261201T182254Z): typed "Poland" looked committed while
+    // the Country option stayed aria-selected=false — must still click.
+    if (want && already.some((p) => p === want) && !menuStillOpen) return true;
     try {
       if (clickEl.scrollIntoView) clickEl.scrollIntoView({ block: "nearest" });
     } catch {
@@ -13777,8 +13890,18 @@ async function fillGeneratedAnswersInPage(answers) {
       element &&
       element.closest &&
       element.closest(".select-shell, [class*='__control']");
+    // UKG Ultimate select-module: while aria-expanded=true, `.value` is filter text only
+    // (apply-ukg-com-20261201T182254Z Country "Poland" still showing an unselected option).
+    const ukgSelectFilterOpen =
+      element &&
+      element.getAttribute &&
+      element.getAttribute("role") === "combobox" &&
+      element.getAttribute("aria-expanded") === "true" &&
+      element.closest &&
+      element.closest('[class*="select-module_select"], [data-test-id*="country" i], [id*="q_country"]');
     if (
       !reactSelectFilter &&
+      !ukgSelectFilterOpen &&
       element &&
       (element.tagName === "INPUT" || element.tagName === "TEXTAREA") &&
       String(element.value || "").trim()
@@ -13978,6 +14101,18 @@ async function fillGeneratedAnswersInPage(answers) {
       return true;
     }
     if (isReactSelectAlreadySet(element, desiredText)) return true;
+    // UKG Ultimate Country/etc.: open menu + typed filter is not a commit
+    // (apply-ukg-com-20261201T182254Z).
+    if (
+      element &&
+      element.getAttribute &&
+      element.getAttribute("role") === "combobox" &&
+      element.getAttribute("aria-expanded") === "true" &&
+      element.closest &&
+      element.closest('[class*="select-module_select"], [data-test-id*="country" i], [id*="q_country"]')
+    ) {
+      return false;
+    }
     const display = reactSelectDisplayValue(element);
     if (!display || isGenericSelectPlaceholder(display)) return false;
     if (!desiredText) return true;
