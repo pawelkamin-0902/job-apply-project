@@ -9735,15 +9735,24 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     if (!exp.length) return;
     const container = document.getElementById("work-experience-container");
     const addBtn = document.getElementById("add-work-experience");
-    if (!container && !addBtn && !document.getElementById("work_title_1")) return;
+    // Cards are not always 1..N — Dropbox reuses counters after Add/remove
+    // (www-dropbox-jobs-20261201T185623Z had work_title_6..11 only).
+    function listCardIndices() {
+      const idxs = new Set();
+      const root = container || document;
+      for (const el of root.querySelectorAll(
+        '[id^="work-experience-"], input[id^="work_title_"], select[id^="work_company_"], input[id^="work_company_"]'
+      )) {
+        const m = String(el.id || "").match(/^(?:work-experience|work_title|work_company)_(\d+)$/i);
+        if (m) idxs.add(Number(m[1]));
+      }
+      return [...idxs].filter((n) => Number.isFinite(n) && n > 0).sort((a, b) => a - b);
+    }
+    if (!container && !addBtn && !listCardIndices().length) return;
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
     function countCards() {
-      const byId = container
-        ? container.querySelectorAll('[id^="work-experience-"]').length
-        : 0;
-      if (byId) return byId;
-      return document.querySelectorAll('input[id^="work_title_"]').length;
+      return listCardIndices().length;
     }
 
     function cardCompanyDisplay(index1) {
@@ -9756,10 +9765,14 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       return String((item && (item.textContent || "")) || "").replace(/\s+/g, " ").trim();
     }
 
-    function cardHasHistory(index1) {
-      if (cardCompanyDisplay(index1)) return true;
+    function cardTitleValue(index1) {
       const title = document.getElementById(`work_title_${index1}`);
-      return Boolean(title && String(title.value || "").trim());
+      return String((title && title.value) || "").trim();
+    }
+
+    function cardHasHistory(index1) {
+      // Company chip OR non-empty title — empty Tom Select must NOT count (see companyCommitted).
+      return Boolean(cardCompanyDisplay(index1) || cardTitleValue(index1));
     }
 
     function companyCommitted(index1, company) {
@@ -9768,6 +9781,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         .toLowerCase();
       if (!want) return false;
       const got = cardCompanyDisplay(index1).toLowerCase();
+      // Critical: "".includes is true for every string — empty display must never match.
+      // www-dropbox-jobs-20261201T185623Z reported companies "filled" while titles/UI stayed blank.
+      if (!got) return false;
       return got === want || got.includes(want) || want.includes(got);
     }
 
@@ -9961,9 +9977,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       return false;
     }
 
-    const existingBefore = countCards();
+    const indicesBefore = listCardIndices();
     let historyCount = 0;
-    for (let i = 1; i <= existingBefore; i++) {
+    for (const i of indicesBefore) {
       if (cardHasHistory(i)) historyCount++;
     }
     // Already-imported LinkedIn/prior employment rows: do not click Add (would invent blank
@@ -9971,7 +9987,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     const needed = Math.min(exp.length, 12);
     if (historyCount > 0) {
       console.info(
-        `[Auto Fill][work-exp] skip Add — ${historyCount}/${existingBefore} cards already have company/title history`
+        `[Auto Fill][work-exp] skip Add — ${historyCount}/${indicesBefore.length} cards already have company/title history`
       );
     } else {
       for (let guard = 0; guard < 16 && countCards() < needed; guard++) {
@@ -9984,18 +10000,23 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         await sleep(250);
       }
     }
-    const cardCount = countCards();
+    const indices = listCardIndices();
     console.info(
-      `[Auto Fill][work-exp] dropbox-style cards=${cardCount} profileJobs=${exp.length} historyCards=${historyCount}`
+      `[Auto Fill][work-exp] dropbox-style cards=${indices.length} indices=[${indices.join(",")}] profileJobs=${exp.length} historyCards=${historyCount}`
     );
 
-    // Map profile jobs onto cards: skip slots that already have history when we skipped Add
-    // (keep imported rows); otherwise fill 1..needed as before.
+    // Map profile jobs onto real card indices (may be 6..11, not 1..5). When a card already
+    // has company history but an empty Job Title / dates, still fill the blanks from profile
+    // instead of leaving them for GPT or reporting already-set with nothing visible.
     let profileIdx = 0;
-    for (let index1 = 1; index1 <= cardCount && profileIdx < exp.length; index1++) {
+    for (const index1 of indices) {
+      if (profileIdx >= exp.length) break;
       const already = cardHasHistory(index1);
-      if (historyCount > 0 && already) {
-        // Leave imported row alone; mark controls touched so the generic loop doesn't GPT them.
+      const titleEmpty = !cardTitleValue(index1);
+      const companyEmpty = !cardCompanyDisplay(index1);
+
+      // Fully populated imported row: leave alone.
+      if (historyCount > 0 && already && !titleEmpty && !companyEmpty) {
         for (const id of [
           `work_title_${index1}`,
           `work_company_${index1}`,
@@ -10007,12 +10028,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           const el = document.getElementById(id);
           if (el) touched.add(el);
         }
-        const shown = cardCompanyDisplay(index1) || "(existing)";
+        const shown = cardCompanyDisplay(index1) || cardTitleValue(index1) || "(existing)";
         filledOut.push({
           label: `Work Experience ${index1} - Company`,
           value: shown,
           source: "already-set",
         });
+        profileIdx++;
         continue;
       }
 
@@ -10022,19 +10044,35 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       const { start, end, isPresent } = resolveExperienceDateRange(entry);
 
       const titleInput = document.getElementById(`work_title_${index1}`);
-      if (titleInput && entry.title) {
+      if (titleInput && entry.title && titleEmpty) {
         const titleOk = await fillSingle(titleInput, entry.title);
         touched.add(titleInput);
         if (titleOk || String(titleInput.value || "").trim()) {
           filledOut.push({ label: `${prefix} - Job Title`, value: entry.title, source: "profile" });
         }
+      } else if (titleInput) {
+        touched.add(titleInput);
       }
 
-      if (entry.company) {
+      if (entry.company && companyEmpty) {
         const ok = await fillCompanyField(index1, entry.company);
         if (ok) {
           filledOut.push({ label: `${prefix} - Company`, value: entry.company, source: "profile" });
+        } else {
+          console.warn(
+            `[Auto Fill][work-exp] company not committed for slot ${index1} ("${entry.company}")`
+          );
         }
+      } else if (!companyEmpty) {
+        for (const id of [`work_company_${index1}`, `work_company_${index1}-ts-control`]) {
+          const el = document.getElementById(id);
+          if (el) touched.add(el);
+        }
+        filledOut.push({
+          label: `${prefix} - Company`,
+          value: cardCompanyDisplay(index1),
+          source: already ? "already-set" : "profile",
+        });
       }
 
       const currentCb = document.getElementById(`work_current_${index1}`);
@@ -10054,16 +10092,18 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
 
       const startInput = document.getElementById(`work_startdate_${index1}`);
       const startVal = toMonthInputValue(start);
-      if (startInput && startVal) {
+      if (startInput && startVal && !String(startInput.value || "").trim()) {
         await fillSingle(startInput, startVal);
         touched.add(startInput);
         filledOut.push({ label: `${prefix} - From Date`, value: startVal, source: "profile" });
+      } else if (startInput) {
+        touched.add(startInput);
       }
 
       const endInput = document.getElementById(`work_enddate_${index1}`);
       if (endInput) {
         touched.add(endInput);
-        if (!isPresent) {
+        if (!isPresent && !String(endInput.value || "").trim()) {
           const endVal = toMonthInputValue(end);
           if (endVal) {
             await fillSingle(endInput, endVal);

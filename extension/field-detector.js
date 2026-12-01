@@ -1980,11 +1980,22 @@ function isFormChromeActionButton(button) {
   ) {
     return true;
   }
+  // Dropbox/CMS step footers: Save & Continue sits next to section Add under the Employment
+  // fieldset legend — www-dropbox-jobs-20261201T185623Z mis-grouped them as GPT answers.
+  if (button.hasAttribute && button.hasAttribute("data-step-next-btn")) return true;
+  const id = String((button.id || "") + " " + ((button.getAttribute && button.getAttribute("name")) || ""));
+  if (/^add[-_]?(work|education|experience|skill|another)?/i.test(id.trim()) || /\badd-(work|education)/i.test(id)) {
+    return true;
+  }
   const dataUi = (button.getAttribute && button.getAttribute("data-ui")) || "";
   if (/cancel|submit|close|dismiss/i.test(dataUi)) return true;
   if ((button.type === "submit" || button.type === "reset") && !isAshbyYesNoAnswerButton(button)) return true;
-  const t = (button.textContent || "").replace(/\s+/g, " ").trim();
-  return /^(cancel|close|dismiss|submit(\s+application)?|apply(\s+now)?|save(\s+and\s+continue)?|back|next|continue|skip)$/i.test(
+  // Normalize "Save & Continue" / "Save + Continue" to match the and-form chrome regex.
+  const t = (button.textContent || "")
+    .replace(/\s+/g, " ")
+    .replace(/\s*[&+]\s*/g, " and ")
+    .trim();
+  return /^(cancel|close|dismiss|submit(\s+application)?|apply(\s+now)?|save(\s+and\s+continue)?|save(\s+changes)?|back|next|continue|skip|add(\s+(another|more))?)$/i.test(
     t
   );
 }
@@ -2008,6 +2019,15 @@ function collectButtonGroups(claimed) {
     // CV" - a real file input anywhere in the same group is a reliable, ATS-agnostic signal
     // these are upload actions, never a real multi-choice answer.
     if (container.querySelector('input[type="file"]')) continue;
+    // Dropbox Employment / Education fieldsets wrap repeating cards + Add + Save & Continue —
+    // never a multi-choice question (www-dropbox-jobs-20261201T185623Z → GPT on "Employment").
+    if (
+      container.querySelector(
+        '#work-experience-container, #education-container, #add-work-experience, #add-education, [id^="work-experience-"], [id^="work_title_"], [id^="edu_"]'
+      )
+    ) {
+      continue;
+    }
     const buttons = [...container.querySelectorAll("button")].filter((b) => {
       const t = (b.textContent || "").trim();
       // Neither button-group pass previously checked visibility at all - confirmed live, a
