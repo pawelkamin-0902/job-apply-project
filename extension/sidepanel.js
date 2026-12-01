@@ -715,6 +715,42 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
   const tab = await chrome.tabs.create({ url: "https://chatgpt.com/", active: false });
   notify(`tab ${tab.id} created (background — not stealing focus)`);
 
+  // If the user (or Chrome) closes the ChatGPT tab mid-run, stop the job-tab waiter
+  // immediately — do not keep polling "No tab with id" until the 180s deadline.
+  let gptTabClosed = false;
+  let resolveGptTabClosed = null;
+  const gptTabClosedPromise = new Promise((resolve) => {
+    resolveGptTabClosed = resolve;
+  });
+  function markGptTabClosed(source) {
+    if (gptTabClosed) return;
+    gptTabClosed = true;
+    appendGptRunLog(`TAB_CLOSED (${source || "unknown"}) tab=${tab.id}`);
+    try {
+      if (resolveGptTabClosed) resolveGptTabClosed(source || "closed");
+    } catch {
+      /* ignore */
+    }
+  }
+  function onGptTabRemoved(tabId) {
+    if (tabId === tab.id) markGptTabClosed("tabs.onRemoved");
+  }
+  try {
+    chrome.tabs.onRemoved.addListener(onGptTabRemoved);
+  } catch {
+    /* ignore */
+  }
+  function assertGptTabOpen(phase) {
+    if (!gptTabClosed) return;
+    throw new Error(
+      `ChatGPT tab was closed — stopped ${expectKind} wait${phase ? ` (${phase})` : ""}. Close is enough; no need to wait out the timeout.`
+    );
+  }
+  function isMissingTabError(err) {
+    const msg = err && err.message ? err.message : String(err || "");
+    return /No tab with id/i.test(msg) || /Receiving end does not exist/i.test(msg);
+  }
+
   // Tab the user was on right before WE briefly activated GPT (wake/Send). Restoring to
   // previousTabId/myTabId would yank focus across parallel jobs (finish order 2→3→1→4).
   let focusReturnTabId = null;
@@ -802,11 +838,12 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
     notify("waiting for tab document to finish loading...");
     await new Promise((resolve) => {
       let settled = false;
+      let timer = null;
       function finish() {
         if (settled) return;
         settled = true;
         chrome.tabs.onUpdated.removeListener(onUpdated);
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         resolve();
       }
       function onUpdated(tabId, info) {
@@ -816,14 +853,19 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
         }
       }
       chrome.tabs.onUpdated.addListener(onUpdated);
+      gptTabClosedPromise.then(() => finish());
       chrome.tabs
         .get(tab.id)
         .then((t) => {
           if (t.status === "complete") finish();
         })
-        .catch(() => finish());
-      const timer = setTimeout(finish, 20000);
+        .catch(() => {
+          markGptTabClosed("tabs.get-during-load");
+          finish();
+        });
+      timer = setTimeout(finish, 20000);
     });
+    assertGptTabOpen("document-load");
     notify("document complete — waiting for ChatGPT UI to be ready (not typing yet)...");
     await snapshotGptTabHtml(tab.id, "doc-complete");
 
@@ -837,6 +879,7 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
       let wokeOnce = false;
       let lastReadyNotify = "";
       while (Date.now() < readyDeadline) {
+        assertGptTabOpen("ready-wait");
         try {
           const [inj] = await chrome.scripting.executeScript({
             target: { tabId: tab.id },
@@ -858,6 +901,7 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
             await new Promise((resolve) => setTimeout(resolve, 1500));
             await leaveChatGptIfFocused();
             appendGptRunLog("FOCUS_LEAVE after blank-page wake");
+            assertGptTabOpen("ready-wake");
             await snapshotGptTabHtml(tab.id, "blank-wake");
             blankStreak = 0;
           }
@@ -880,10 +924,18 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
             lastReadyNotify = readyLine;
           }
         } catch (err) {
+          if (gptTabClosed || isMissingTabError(err)) {
+            markGptTabClosed("ready-probe-missing-tab");
+            assertGptTabOpen("ready-probe");
+          }
           notify(`ready probe threw: ${err && err.message ? err.message : err}`);
         }
-        await new Promise((resolve) => setTimeout(resolve, 500));
+        await Promise.race([
+          new Promise((resolve) => setTimeout(resolve, 500)),
+          gptTabClosedPromise,
+        ]);
       }
+      assertGptTabOpen("ready-wait-end");
       if (!ready) {
         await snapshotGptTabHtml(tab.id, "not-ready");
         gptRunOutcome = "not-ready";
@@ -899,16 +951,26 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
     let sendResult = null;
     try {
       const sendInj = await withTimeout(
-        chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          func: sendChatGptPromptInPage,
-          args: [prompt],
-        }),
+        Promise.race([
+          chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            func: sendChatGptPromptInPage,
+            args: [prompt],
+          }),
+          gptTabClosedPromise.then(() => {
+            throw new Error(`ChatGPT tab was closed during paste/send`);
+          }),
+        ]),
         120000,
         "ChatGPT prompt paste/send"
       );
       sendResult = sendInj && sendInj[0] && sendInj[0].result;
     } catch (err) {
+      if (gptTabClosed || isMissingTabError(err) || /closed during paste/i.test(err && err.message ? err.message : "")) {
+        markGptTabClosed("phase1-paste");
+        gptRunOutcome = "tab-closed";
+        assertGptTabOpen("phase1-paste");
+      }
       notify(`phase1 executeScript threw: ${err && err.message ? err.message : err}`);
     }
     notify(`phase1 prepare: ${JSON.stringify(sendResult || null)}`);
@@ -969,7 +1031,12 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
     const pollDeadline = Date.now() + 180000;
     let pollIndex = 0;
     while (Date.now() < pollDeadline) {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      assertGptTabOpen("phase2-poll");
+      await Promise.race([
+        new Promise((resolve) => setTimeout(resolve, 1000)),
+        gptTabClosedPromise,
+      ]);
+      assertGptTabOpen("phase2-poll");
       pollIndex += 1;
       let pollResult = null;
       try {
@@ -979,10 +1046,17 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
         });
         pollResult = pollInj && pollInj.result;
       } catch (err) {
+        if (gptTabClosed || isMissingTabError(err)) {
+          markGptTabClosed("phase2-missing-tab");
+          gptRunOutcome = "tab-closed";
+          notify(`phase2 poll#${pollIndex}: ChatGPT tab gone — aborting wait`);
+          assertGptTabOpen("phase2-poll");
+        }
         notify(`phase2 poll#${pollIndex} threw: ${err && err.message ? err.message : err}`);
         continue;
       }
       if (!pollResult) {
+        // Empty inject can be SPA nav; a closed tab is fatal (handled above). One miss is OK.
         notify(`phase2 poll#${pollIndex}: empty inject result (SPA navigation?)`);
         continue;
       }
@@ -1050,25 +1124,35 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
     return text;
   } catch (err) {
     gptRunError = err && err.message ? err.message : String(err);
+    if (gptTabClosed && gptRunOutcome === "unknown") gptRunOutcome = "tab-closed";
     if (gptRunOutcome === "unknown") gptRunOutcome = "error";
     appendGptRunLog(`ERROR outcome=${gptRunOutcome}`, gptRunError);
     throw err;
   } finally {
+    try {
+      chrome.tabs.onRemoved.removeListener(onGptTabRemoved);
+    } catch {
+      /* ignore */
+    }
     // Always close the automation tab (resume / answers / cover), even if delete timed out,
     // the reply wasn't JSON, or the user is focused on ChatGPT.
     // Do NOT chrome.tabs.update() back to the owning job tab: with 4 parallel Generate JSON
     // runs finishing as 2→3→1→4 that would yank focus across those job tabs. JSON still
     // lands in each job's own panel via publishPanelFieldUpdate(myTabId, ...).
-    try {
-      await chrome.tabs.remove(tab.id);
-      notify(`closed ChatGPT tab ${tab.id}`);
-    } catch {
+    if (!gptTabClosed) {
       try {
         await chrome.tabs.remove(tab.id);
-        notify(`closed ChatGPT tab ${tab.id} (retry)`);
+        notify(`closed ChatGPT tab ${tab.id}`);
       } catch {
-        /* Tab may already be closed */
+        try {
+          await chrome.tabs.remove(tab.id);
+          notify(`closed ChatGPT tab ${tab.id} (retry)`);
+        } catch {
+          /* Tab may already be closed */
+        }
       }
+    } else {
+      notify(`ChatGPT tab ${tab.id} already closed — waiter stopped`);
     }
     appendGptRunLog(`END outcome=${gptRunOutcome}`);
     // Persist on the job tab's company folder (and session storage for Save Sample).
