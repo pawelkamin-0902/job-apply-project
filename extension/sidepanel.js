@@ -191,6 +191,41 @@ async function executeInTab(tabId, details, { applicationOnly = false } = {}) {
 
 // console-capture.js must load before field-detector.js so [Auto Fill] logs are buffered for
 // Save Sample and post-mortem debugging on real ATS pages.
+function installMainWorldTomSelectBridge() {
+  if (window.__afTomSelectBridge) return;
+  window.__afTomSelectBridge = true;
+  window.addEventListener("message", (ev) => {
+    if (!ev || !ev.data || ev.data.source !== "__af_tomselect") return;
+    const { token, selectId, company } = ev.data;
+    let ok = false;
+    try {
+      const el = document.getElementById(selectId);
+      const ts = el && el.tomselect;
+      if (ts && typeof ts.addOption === "function" && typeof ts.setValue === "function") {
+        const value = String(company || "").trim();
+        if (value) {
+          ts.addOption({ value, text: value });
+          ts.setValue(value, true);
+          const cur = String((typeof ts.getValue === "function" && ts.getValue()) || el.value || "");
+          ok = cur === value || cur.toLowerCase() === value.toLowerCase();
+          if (!ok && typeof ts.createItem === "function") {
+            try {
+              ts.createItem(value);
+              const cur2 = String((typeof ts.getValue === "function" && ts.getValue()) || el.value || "");
+              ok = cur2 === value || cur2.toLowerCase().includes(value.toLowerCase());
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+      }
+    } catch {
+      ok = false;
+    }
+    window.postMessage({ type: token, ok }, "*");
+  });
+}
+
 async function injectPageScripts(tabId, { applicationOnly = false } = {}) {
   const target = await scriptTarget(tabId, { applicationOnly });
   // console-capture → field-detector → autofill-widgets (shared async typeahead / Workday ready)
@@ -199,11 +234,28 @@ async function injectPageScripts(tabId, { applicationOnly = false } = {}) {
     for (const file of pageFiles) {
       await chrome.scripting.executeScript({ target, files: [file] });
     }
+    // Dropbox Tom Select lives in the page (MAIN) world — isolated injects cannot see
+    // el.tomselect, and inline <script> bridges are blocked by CSP
+    // (www-dropbox-jobs-20261201T201856Z: typed company then Enter closed empty dropdown).
+    await chrome.scripting.executeScript({
+      target,
+      world: "MAIN",
+      func: installMainWorldTomSelectBridge,
+    });
   } catch (err) {
     if (applicationOnly && target.frameIds) {
       const fallback = { tabId, allFrames: true };
       for (const file of pageFiles) {
         await chrome.scripting.executeScript({ target: fallback, files: [file] });
+      }
+      try {
+        await chrome.scripting.executeScript({
+          target: fallback,
+          world: "MAIN",
+          func: installMainWorldTomSelectBridge,
+        });
+      } catch {
+        /* MAIN bridge optional */
       }
       return;
     }
@@ -9852,8 +9904,8 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       return got === want || got.includes(want) || want.includes(got);
     }
 
-    // www-dropbox-jobs-20261201T182123Z: select.tomselect is a MAIN-world expando — invisible
-    // from isolated executeScript. Bridge via an inline page script when CSP allows.
+    // www-dropbox-jobs-20261201T182123Z / 201856Z: select.tomselect is MAIN-world only.
+    // Prefer postMessage → MAIN bridge (installed by injectPageScripts); no inline <script>.
     function setTomSelectViaPageWorld(selectId, company) {
       return new Promise((resolve) => {
         const token = `__af_ts_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -9863,26 +9915,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           resolve(Boolean(ev.data.ok));
         };
         window.addEventListener("message", onMsg);
-        let script;
         try {
-          script = document.createElement("script");
-          script.textContent = `(() => {
-            let ok = false;
-            try {
-              const el = document.getElementById(${JSON.stringify(selectId)});
-              const ts = el && el.tomselect;
-              const company = ${JSON.stringify(company)};
-              if (ts && typeof ts.addOption === "function" && typeof ts.setValue === "function") {
-                ts.addOption({ value: company, text: company });
-                ts.setValue(company, true);
-                const cur = String((typeof ts.getValue === "function" && ts.getValue()) || el.value || "");
-                ok = cur === company || cur.toLowerCase() === company.toLowerCase();
-              }
-            } catch (e) { ok = false; }
-            window.postMessage({ type: ${JSON.stringify(token)}, ok: ok }, "*");
-          })();`;
-          (document.documentElement || document.head).appendChild(script);
-          script.remove();
+          window.postMessage(
+            { source: "__af_tomselect", token, selectId, company: String(company || "").trim() },
+            "*"
+          );
         } catch {
           window.removeEventListener("message", onMsg);
           resolve(false);
@@ -9891,19 +9928,72 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         setTimeout(() => {
           window.removeEventListener("message", onMsg);
           resolve(false);
-        }, 1200);
+        }, 800);
       });
+    }
+
+    function typeIntoTomSelectControl(control, text) {
+      try {
+        control.focus();
+      } catch {
+        /* ignore */
+      }
+      const proto = window.HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value") && Object.getOwnPropertyDescriptor(proto, "value").set;
+      if (setter) setter.call(control, "");
+      else control.value = "";
+      control.dispatchEvent(new Event("input", { bubbles: true }));
+      let ok = false;
+      try {
+        if (typeof document.execCommand === "function") {
+          document.execCommand("selectAll", false, null);
+          ok = document.execCommand("insertText", false, text);
+        }
+      } catch {
+        ok = false;
+      }
+      if (!ok || String(control.value || "") !== text) {
+        if (setter) setter.call(control, text);
+        else control.value = text;
+        try {
+          control.dispatchEvent(
+            new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertText", data: text })
+          );
+        } catch {
+          control.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      }
+      control.dispatchEvent(new Event("keyup", { bubbles: true }));
+    }
+
+    function clickTomSelectOption(el) {
+      if (!el) return;
+      for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+        try {
+          el.dispatchEvent(
+            new MouseEvent(type, { bubbles: true, cancelable: true, view: window, buttons: 1 })
+          );
+        } catch {
+          try {
+            el.click();
+          } catch {
+            /* ignore */
+          }
+        }
+      }
     }
 
     async function fillCompanyField(index1, company) {
       if (!company) return false;
       const selectId = `work_company_${index1}`;
       const select = document.getElementById(selectId);
+      const wrap =
+        (select && select.closest && select.closest(".ts-wrapper")) ||
+        document.querySelector(`.ts-wrapper:has(#${CSS.escape(selectId)})`);
       const control =
         document.getElementById(`${selectId}-ts-control`) ||
+        (wrap && wrap.querySelector(".ts-control input, input[role='combobox']")) ||
         (select &&
-          select.closest &&
-          select.closest(".mb-3, .col-12, .row, div") &&
           select.parentElement &&
           select.parentElement.querySelector(".ts-control input, input[role='combobox']"));
       if (select) touched.add(select);
@@ -9911,119 +10001,114 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
 
       if (companyCommitted(index1, company)) return true;
 
-      // 1) MAIN-world Tom Select API (isolated world cannot see el.tomselect).
+      // 1) MAIN-world Tom Select API via bridge (no CSP inline script).
       if (await setTomSelectViaPageWorld(selectId, company)) {
         if (companyCommitted(index1, company)) return true;
       }
 
-      // Direct API if somehow reachable in this world (tests / rare embeds).
-      const ts = select && select.tomselect;
-      if (ts && typeof ts.addOption === "function" && typeof ts.setValue === "function") {
-        try {
-          ts.addOption({ value: company, text: company });
-          ts.setValue(company, true);
-          if (companyCommitted(index1, company)) return true;
-        } catch {
-          /* fall through */
-        }
-      }
-
-      // 2) Drive the visible Tom Select control: type → click option / Create → verify.
-      // www-dropbox-jobs-20261201T182123Z: appending a bare <option> left wrappers `.invalid`
-      // with no `.item` chip — the UI never committed.
+      // 2) UI: open → type with insertText → click Create/option. Never Enter/blur while
+      // empty — that closes the dropdown with no chip (www-dropbox-jobs-20261201T201856Z).
       if (control) {
         try {
           control.scrollIntoView({ block: "center", inline: "nearest" });
         } catch {
           /* ignore */
         }
+        const openTarget = (wrap && wrap.querySelector(".ts-control")) || control;
         try {
-          control.click();
+          openTarget.click();
           control.focus();
         } catch {
           /* ignore */
         }
-        await sleep(80);
-        nativeSet(control, "");
-        await sleep(40);
-        nativeSet(control, company);
-        await sleep(200);
+        await sleep(120);
+        typeIntoTomSelectControl(control, company);
+        await sleep(350);
 
-        const dropdown =
+        const dropdownRoot = () =>
           document.getElementById(`${selectId}-ts-dropdown`) ||
+          (wrap && wrap.querySelector(".ts-dropdown-content, .ts-dropdown")) ||
           (control.closest &&
             control.closest(".ts-wrapper") &&
             control.closest(".ts-wrapper").querySelector(".ts-dropdown-content, .ts-dropdown"));
 
+        // Ensure dropdown is visible; re-open if Enter-from-elsewhere closed it.
+        for (let openTry = 0; openTry < 3; openTry++) {
+          const dd = dropdownRoot();
+          const open =
+            control.getAttribute("aria-expanded") === "true" ||
+            (dd && dd.offsetParent !== null) ||
+            (dd && getComputedStyle(dd).display !== "none");
+          if (open) break;
+          try {
+            openTarget.click();
+            control.focus();
+          } catch {
+            /* ignore */
+          }
+          typeIntoTomSelectControl(control, company);
+          await sleep(280);
+        }
+
         let picked = false;
-        for (let poll = 0; poll < 12 && !picked; poll++) {
+        for (let poll = 0; poll < 20 && !picked; poll++) {
+          const dropdown = dropdownRoot();
           const opts = dropdown
             ? [
                 ...dropdown.querySelectorAll(
-                  "[data-selectable], .option, .create, [role='option'], .ts-option"
+                  ".create[data-selectable], .create, [data-selectable], .option, [role='option'], .ts-option"
                 ),
               ]
             : [];
           const want = company.toLowerCase();
           const match =
+            opts.find((o) => /create|^\s*add\b/i.test(o.className + " " + (o.textContent || "")) &&
+              (o.textContent || "").toLowerCase().includes(want)) ||
             opts.find((o) => ((o.textContent || "").replace(/\s+/g, " ").trim().toLowerCase() === want)) ||
             opts.find((o) => /add\b/i.test(o.textContent || "") && (o.textContent || "").toLowerCase().includes(want)) ||
             opts.find((o) => ((o.textContent || "").toLowerCase().includes(want)));
           if (match) {
-            try {
-              if (typeof simulateClick === "function") simulateClick(match);
-              else match.click();
-            } catch {
-              try {
-                match.click();
-              } catch {
-                /* ignore */
-              }
-            }
+            clickTomSelectOption(match);
             picked = true;
-            await sleep(180);
+            await sleep(220);
             break;
           }
-          if (poll === 3 || poll === 7) {
-            control.dispatchEvent(
-              new KeyboardEvent("keydown", {
-                key: "Enter",
-                code: "Enter",
-                keyCode: 13,
-                bubbles: true,
-                cancelable: true,
-              })
-            );
-            control.dispatchEvent(
-              new KeyboardEvent("keyup", {
-                key: "Enter",
-                code: "Enter",
-                keyCode: 13,
-                bubbles: true,
-                cancelable: true,
-              })
-            );
+          // ArrowDown to highlight Create, then Enter ONLY when an option exists.
+          if (poll === 6 || poll === 12) {
+            if (opts.length) {
+              control.dispatchEvent(
+                new KeyboardEvent("keydown", {
+                  key: "ArrowDown",
+                  code: "ArrowDown",
+                  keyCode: 40,
+                  bubbles: true,
+                  cancelable: true,
+                })
+              );
+              await sleep(60);
+              control.dispatchEvent(
+                new KeyboardEvent("keydown", {
+                  key: "Enter",
+                  code: "Enter",
+                  keyCode: 13,
+                  bubbles: true,
+                  cancelable: true,
+                })
+              );
+              await sleep(180);
+              if (companyCommitted(index1, company)) {
+                picked = true;
+                break;
+              }
+            }
           }
-          await sleep(100);
+          await sleep(120);
         }
 
         if (!companyCommitted(index1, company)) {
-          // Last resort: Tab/Enter to accept create-on-blur behavior.
-          control.dispatchEvent(
-            new KeyboardEvent("keydown", {
-              key: "Enter",
-              code: "Enter",
-              keyCode: 13,
-              bubbles: true,
-              cancelable: true,
-            })
-          );
-          try {
-            control.blur();
-          } catch {
-            /* ignore */
-          }
-          await sleep(150);
+          // Retry MAIN bridge after UI typing (dropdown may have registered create).
+          await setTomSelectViaPageWorld(selectId, company);
+          await sleep(120);
         }
 
         const ok = companyCommitted(index1, company);
