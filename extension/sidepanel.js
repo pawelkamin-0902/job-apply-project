@@ -11974,7 +11974,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       /\bcover(ing)?\s*letter\b/i.test(ownLabel) ||
       (typeof detectCategory === "function" &&
         (detectCategory(label) === "cover_letter" || detectCategory(ownLabel) === "cover_letter"));
-    const fieldRequired = isRequiredField(element, host) || isCoverLetter;
+    // Do NOT force cover letter required — Workable marks many as (Optional) /
+    // aria-required=false (apply-workable-com-20261201T173229Z). Only GPT-generate when
+    // the form actually requires it; optional letters stay blank unless the side-panel
+    // Cover letter box already has text (filled above via coverLetterText).
+    const fieldRequired = isRequiredField(element, host);
     const screenCat = detectCategory(label) || detectCategory(ownLabel);
     // Optional "reasonable adjustments" still has a safe default (No) — leaving it blank on
     // Pinpoint (careers.pod-point.com 20260813T152008Z) looked like Auto Fill skipped the
