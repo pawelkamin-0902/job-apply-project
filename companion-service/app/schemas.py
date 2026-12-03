@@ -194,6 +194,22 @@ class CoverLetterGenerateResponse(BaseModel):
     total_cost_usd: float | None = None
     usage: dict[str, int] | None = None
     model: str | None = None
+    cover_letter_docx_path: str | None = None
+    cover_letter_pdf_path: str | None = None
+
+
+class SaveCoverLetterRequest(BaseModel):
+    """Persist cover letter plain text as Word + PDF (after GPT-auto or paste)."""
+
+    company: str
+    text: str
+    saved_dir: str | None = None
+
+
+class SaveCoverLetterResponse(BaseModel):
+    saved_dir: str
+    cover_letter_docx_path: str | None = None
+    cover_letter_pdf_path: str | None = None
 
 
 class RenderRequest(BaseModel):

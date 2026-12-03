@@ -72,6 +72,8 @@ from app.schemas import (
     ResumeTextResponse,
     ResumeTemplateChoice,
     ResumeTemplateOption,
+    SaveCoverLetterRequest,
+    SaveCoverLetterResponse,
     SaveSampleRequest,
     SaveSampleResponse,
     Settings,
@@ -804,6 +806,26 @@ async def _generate_cover_letter_text(settings, system_prompt: str, user_message
         raise HTTPException(status_code=502, detail=f"Cover letter generation failed: {exc}") from exc
 
 
+def _write_cover_letter_files(save_dir: Path, text: str) -> tuple[Path | None, Path | None]:
+    """Write cover_letter.docx + cover_letter.pdf. Returns paths that succeeded."""
+    letter_text = normalize_cover_letter_text(text)
+    if not letter_text.strip():
+        return None, None
+    cover_docx_path = save_dir / "cover_letter.docx"
+    cover_pdf_path = save_dir / "cover_letter.pdf"
+    docx_ok: Path | None = cover_docx_path
+    pdf_ok: Path | None = cover_pdf_path
+    try:
+        build_plain_docx(letter_text, cover_docx_path)
+    except PermissionError:
+        docx_ok = None
+    try:
+        build_plain_pdf(letter_text, cover_pdf_path)
+    except PermissionError:
+        pdf_ok = None
+    return docx_ok, pdf_ok
+
+
 def _cover_letter_has_resume_grounding(body: CoverLetterGenerateRequest) -> bool:
     if body.resume and isinstance(body.resume, dict) and body.resume:
         return True
@@ -868,6 +890,8 @@ async def generate_cover_letter(
     (save_dir / "CoverLetterPrompt(used).txt").write_text(
         f"--- SYSTEM PROMPT ---\n{system_prompt}\n\n--- USER MESSAGE ---\n{user_message}\n", encoding="utf-8"
     )
+    (save_dir / "cover_letter.txt").write_text(text, encoding="utf-8")
+    cover_docx_path, cover_pdf_path = _write_cover_letter_files(save_dir, text)
 
     return CoverLetterGenerateResponse(
         text=text,
@@ -880,6 +904,37 @@ async def generate_cover_letter(
             else settings.ollama_model if settings.provider == "ollama"
             else settings.claude_model
         ),
+        cover_letter_docx_path=str(cover_docx_path) if cover_docx_path else None,
+        cover_letter_pdf_path=str(cover_pdf_path) if cover_pdf_path else None,
+    )
+
+
+@app.post("/save-cover-letter", response_model=SaveCoverLetterResponse, dependencies=[Depends(verify_token)])
+async def save_cover_letter(
+    body: SaveCoverLetterRequest, active_person: str = Depends(get_active_person)
+) -> SaveCoverLetterResponse:
+    """Write cover_letter.docx + cover_letter.pdf for already-generated (or pasted) letter text."""
+    text = normalize_cover_letter_text(body.text or "")
+    if len(text) < 40:
+        raise HTTPException(status_code=400, detail="Cover letter text is too short to save.")
+    settings = store.get_settings()
+    if body.saved_dir:
+        save_dir = Path(body.saved_dir)
+        save_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        save_dir = compute_save_dir(settings.apply_root_dir, active_person, body.company)
+        save_dir.mkdir(parents=True, exist_ok=True)
+    (save_dir / "cover_letter.txt").write_text(text, encoding="utf-8")
+    cover_docx_path, cover_pdf_path = _write_cover_letter_files(save_dir, text)
+    if cover_docx_path is None and cover_pdf_path is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Could not write cover_letter.docx or cover_letter.pdf — are they open in another program?",
+        )
+    return SaveCoverLetterResponse(
+        saved_dir=str(save_dir),
+        cover_letter_docx_path=str(cover_docx_path) if cover_docx_path else None,
+        cover_letter_pdf_path=str(cover_pdf_path) if cover_pdf_path else None,
     )
 
 
@@ -1129,19 +1184,14 @@ async def render(body: RenderRequest, active_person: str = Depends(get_active_pe
     cover_docx_path = None
     cover_pdf_path = None
     if body.cover_letter_text and body.cover_letter_text.strip():
-        letter_text = normalize_cover_letter_text(body.cover_letter_text)
-        cover_docx_path = save_dir / "cover_letter.docx"
-        cover_pdf_path = save_dir / "cover_letter.pdf"
-        try:
-            build_plain_docx(letter_text, cover_docx_path)
-        except PermissionError as exc:
-            cover_docx_path = None
-            errors.append(f"cover docx: could not write {exc.filename}")
-        try:
-            build_plain_pdf(letter_text, cover_pdf_path)
-        except PermissionError as exc:
-            cover_pdf_path = None
-            errors.append(f"cover pdf: could not write {exc.filename}")
+        (save_dir / "cover_letter.txt").write_text(
+            normalize_cover_letter_text(body.cover_letter_text), encoding="utf-8"
+        )
+        cover_docx_path, cover_pdf_path = _write_cover_letter_files(save_dir, body.cover_letter_text)
+        if cover_docx_path is None:
+            errors.append("cover docx: could not write (file locked?)")
+        if cover_pdf_path is None:
+            errors.append("cover pdf: could not write (file locked?)")
 
     return RenderResponse(
         docx_path=str(docx_path) if docx_path else f"FAILED: {errors[0] if errors else ''}",

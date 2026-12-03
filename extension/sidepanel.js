@@ -17982,6 +17982,29 @@ function stripCoverLetterMarkdown(text) {
     .trim();
 }
 
+async function persistCoverLetterWordAndPdf(text, company) {
+  const reuseDir = company === lastSavedDirCompany ? lastSavedDir : null;
+  const data = await apiFetch("/save-cover-letter", {
+    method: "POST",
+    body: JSON.stringify({
+      company,
+      text,
+      saved_dir: reuseDir,
+    }),
+  });
+  lastSavedDir = data.saved_dir;
+  lastSavedDirCompany = company;
+  return data;
+}
+
+function coverLetterFilesStatus(data) {
+  const names = [data && data.cover_letter_docx_path, data && data.cover_letter_pdf_path]
+    .filter(Boolean)
+    .map((p) => String(p).split(/[\\/]/).pop());
+  if (!names.length) return "";
+  return ` Saved Word + PDF: ${names.join(", ")}.`;
+}
+
 async function generateCoverLetterText({ statusEl = null, quiet = false } = {}) {
   const resultEl =
     statusEl ||
@@ -18065,10 +18088,15 @@ async function generateCoverLetterText({ statusEl = null, quiet = false } = {}) 
       throw new Error("ChatGPT cover letter reply was too short.");
     }
     el("coverLetter").value = text;
-    if (!quiet && resultEl) resultEl.textContent = "Cover letter generated. Review below.";
+    if (!quiet && resultEl) resultEl.textContent = "Saving cover letter Word + PDF...";
+    const files = await persistCoverLetterWordAndPdf(text, company);
+    const fileNote = coverLetterFilesStatus(files);
+    if (!quiet && resultEl) {
+      resultEl.textContent = `Cover letter generated.${fileNote} Review below.`;
+    }
     await publishPanelFieldUpdate(myTabId, {
       coverLetter: text,
-      generateStatus: quiet ? undefined : "Cover letter generated. Review below.",
+      generateStatus: quiet ? undefined : `Cover letter generated.${fileNote} Review below.`,
       switchToTab: "tab-resume",
     });
     return text;
@@ -18079,8 +18107,15 @@ async function generateCoverLetterText({ statusEl = null, quiet = false } = {}) 
   lastSavedDir = data.saved_dir;
   lastSavedDirCompany = company;
   el("coverLetter").value = data.text;
+  // /generate-cover-letter already writes Word+PDF; if paths missing, persist again.
+  let fileNote = coverLetterFilesStatus(data);
+  if (!fileNote) {
+    if (!quiet && resultEl) resultEl.textContent = "Saving cover letter Word + PDF...";
+    const files = await persistCoverLetterWordAndPdf(data.text, company);
+    fileNote = coverLetterFilesStatus(files);
+  }
   if (!quiet && resultEl) {
-    resultEl.textContent = `Cover letter generated.${formatApiCostLine(data)} Review below.`;
+    resultEl.textContent = `Cover letter generated.${formatApiCostLine(data)}${fileNote} Review below.`;
   }
   return data.text;
 }
