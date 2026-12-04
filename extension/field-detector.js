@@ -268,6 +268,73 @@ function isSmartRecruitersRequiredField(element, host) {
   return null;
 }
 
+// Workable apply.workable.com screening selects: the visible combobox
+// (`role=combobox` / illustrated-input) has no required/aria-required. Required is on a
+// hidden mirror `<input name="QA_*" required aria-hidden>` plus a `*` sibling of the
+// aria-labelledby label. apply-workable-com-20261204T173134Z skipped AWS Glue / DMS /
+// Redshift / English / cooperation / notice as "optional" and only GPT'd the salary
+// textarea (which alone had aria-required=true).
+// Returns true / false / null (not Workable QA — caller falls through).
+function isWorkableRequiredField(element, host) {
+  const el = element || host;
+  if (!el || !el.closest) return null;
+  if (!/(^|\.)workable\.com$/i.test(location.hostname || "")) return null;
+
+  const wrap =
+    el.closest('[data-ui^="QA_"]') ||
+    el.closest('[data-input-type="select"]') ||
+    (el.closest('[data-role="illustrated-input"]') &&
+      el.closest('[data-role="illustrated-input"]').parentElement) ||
+    null;
+
+  const qaName =
+    (wrap && wrap.getAttribute && /^QA_/i.test(wrap.getAttribute("data-ui") || "")
+      ? wrap.getAttribute("data-ui")
+      : null) ||
+    (el.name && /^QA_/i.test(el.name) ? el.name : null) ||
+    (el.id && /^(?:input_)?(QA_\d+)/i.test(el.id) ? el.id.replace(/^input_/, "").replace(/_input$/, "") : null);
+
+  if (qaName) {
+    try {
+      const mirror = document.querySelector(
+        `input[name="${CSS.escape(qaName)}"][required], input[name="${CSS.escape(qaName)}"][aria-required="true"]`
+      );
+      if (mirror) return true;
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (wrap) {
+    const hiddenReq = wrap.querySelector(
+      'input[required], input[aria-required="true"], textarea[required], textarea[aria-required="true"]'
+    );
+    if (hiddenReq) return true;
+  }
+
+  // Asterisk sits beside the label node referenced by aria-labelledby, not inside it.
+  const labelledby = (el.getAttribute && el.getAttribute("aria-labelledby")) || "";
+  const labelId = String(labelledby).split(/\s+/).find(Boolean);
+  if (labelId) {
+    const labelNode = document.getElementById(labelId);
+    if (labelNode) {
+      let scope = labelNode.parentElement;
+      for (let d = 0; d < 4 && scope; d++, scope = scope.parentElement) {
+        const raw = scope.textContent || "";
+        if (/\(\s*optional\s*\)/i.test(raw)) return false;
+        if (/[*•✱]/.test(raw)) return true;
+      }
+    }
+  }
+
+  // Known Workable optional profile fields.
+  const ui = (el.getAttribute && el.getAttribute("data-ui")) || "";
+  if (/^(headline|phone|address|summary|cover_letter)$/i.test(ui)) return false;
+  if (el.id && /^(headline|input_phone|address|summary|cover_letter)$/i.test(el.id)) return false;
+
+  return wrap || qaName ? false : null;
+}
+
 // Pinpoint HQ (pinpointhq.com / careers.pod-point.com): required is marked with
 // `.external-form__label--required` on the field label (and/or `required` in the
 // react-on-rails component JSON). Native `required`/`aria-required` are often absent

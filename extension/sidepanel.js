@@ -5052,6 +5052,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       if (ppReq === true) return true;
       if (ppReq === false) return false;
     }
+    if (typeof isWorkableRequiredField === "function") {
+      const wkReq = isWorkableRequiredField(element, host);
+      if (wkReq === true) return true;
+      if (wkReq === false) return false;
+    }
     if (element.required) return true;
     if (element.getAttribute && element.getAttribute("aria-required") === "true") return true;
     if (host && host !== element && host.getAttribute && host.getAttribute("aria-required") === "true") return true;
