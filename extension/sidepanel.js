@@ -4123,6 +4123,17 @@ function pollChatGptResponseInPage() {
     if (node.getAttribute && node.getAttribute("data-markdown-copy") === "exclude") return "";
     if (node.tagName === "SVG" || node.tagName === "PATH") return "";
     const tag = node.tagName;
+    // Suggested-followup chips / toolbar buttons are not letter body
+    // (GptRun-cover-20261204T174503Z: "Make the opening more distinctive").
+    if (tag === "BUTTON") return "";
+    const cls = (node.getAttribute && node.getAttribute("class")) || "";
+    if (/suggested-followup|group\/suggested-followup/i.test(cls)) return "";
+    if (/text-tertiary/i.test(cls)) {
+      const t = String(node.textContent || "").trim();
+      if (/^(writing|thinking|searching|researching|analyzing|chatgpt(\s+said)?[:.]?)$/i.test(t)) {
+        return "";
+      }
+    }
     if (tag === "BR") return "\n";
     if (tag === "CODE" || tag === "PRE") return node.textContent;
     const inner = Array.from(node.childNodes).map(reconstructMarkdown).join("");
@@ -4131,6 +4142,24 @@ function pollChatGptResponseInPage() {
     if (tag === "A" && node.getAttribute("href")) return `[${inner}](${node.getAttribute("href")})`;
     if (tag === "P" || tag === "DIV" || tag === "LI") return `${inner}\n`;
     return inner;
+  }
+
+  // Cover letters render inside ChatGPT's writing-block; the clean body is mirrored on
+  // data-markdown-copy-text (no "Writing" label / follow-up chips).
+  function extractWritingBlockText(node) {
+    if (!node || !node.querySelector) return "";
+    const rich =
+      (node.matches &&
+        node.matches('[data-markdown-copy-text], [data-testid="chatgpt-writing-block"]') &&
+        node) ||
+      node.querySelector(
+        '[data-markdown-copy="rich-block"][data-markdown-copy-text], [data-markdown-copy-text], [data-testid="chatgpt-writing-block"] [data-markdown-copy-text], [data-oai-writing-block-surface][data-markdown-copy-text]'
+      );
+    if (rich) {
+      const attr = (rich.getAttribute("data-markdown-copy-text") || "").trim();
+      if (attr.length > 40) return attr;
+    }
+    return "";
   }
 
   function looksLikeCompleteJson(text) {
@@ -4392,8 +4421,15 @@ function pollChatGptResponseInPage() {
   }
 
   function readAssistantText(node) {
-    const reconstructed = reconstructMarkdown(node).trim();
-    const plain = (node.innerText || node.textContent || "").replace(/\u200b/g, "").trim();
+    // Prefer writing-block copy text for cover letters — skips "Writing" chrome + follow-ups.
+    const fromBlock = extractWritingBlockText(node);
+    const reconstructed = (fromBlock || reconstructMarkdown(node)).trim();
+    const plain = (
+      fromBlock ||
+      (node.innerText || node.textContent || "")
+    )
+      .replace(/\u200b/g, "")
+      .trim();
     return pickBestJsonFromNode(reconstructed, plain);
   }
 
@@ -4454,7 +4490,10 @@ function pollChatGptResponseInPage() {
   let plainText = "";
   if (!isRealResume && !isRealAnswers && assistants.length) {
     const last = assistants[assistants.length - 1];
-    plainText = reconstructMarkdown(last).trim() || (last.innerText || last.textContent || "").replace(/\u200b/g, "").trim();
+    plainText =
+      extractWritingBlockText(last) ||
+      reconstructMarkdown(last).trim() ||
+      (last.innerText || last.textContent || "").replace(/\u200b/g, "").trim();
     // Drop obvious prompt chrome if the node somehow included it.
     if (/CRITICAL OUTPUT|Respond with ONLY|CANDIDATE PROFILE|MACHINE PARSE ONLY/i.test(plainText) && plainText.length < 400) {
       plainText = "";
@@ -18054,12 +18093,57 @@ function parseResumeJsonFromPanel() {
   }
 }
 
+function stripTrailingChatGptFollowups(text) {
+  // After the signature, ChatGPT appends suggested-followup chips into the scrape
+  // (GptRun-cover-20261204T174503Z: "Make the opening more distinctive",
+  // "Add measurable outcomes to my achievements", sometimes glued together).
+  const lines = String(text || "").split(/\n/);
+  let cut = lines.length;
+  const chipStart =
+    /^(add |emphasize |make the |make your |address |expand |include |highlight |strengthen |shorten |rewrite |improve |focus on |mention |remove |tone down |quantify |keep |open with |tighten )/i;
+  while (cut > 0) {
+    const line = lines[cut - 1].trim();
+    if (!line) {
+      cut -= 1;
+      continue;
+    }
+    const gluedChips =
+      chipStart.test(line) &&
+      line.length < 220 &&
+      !/[.!?]$/.test(line) &&
+      (/^(add|emphasize|make|address|expand|include|highlight)\b.+\b(make|add|emphasize|address|expand|include)\b/i.test(
+        line
+      ) ||
+        chipStart.test(line));
+    if (gluedChips || (chipStart.test(line) && line.length < 120 && !/[.!?]$/.test(line))) {
+      cut -= 1;
+      continue;
+    }
+    break;
+  }
+  return lines.slice(0, cut).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 function stripCoverLetterMarkdown(text) {
-  return (text || "")
+  let t = (text || "")
     .replace(/\*\*(.*?)\*\*/g, "$1")
     .replace(/^```[a-zA-Z]*\n?/gm, "")
     .replace(/\n?```$/gm, "")
+    .replace(/\u200b/g, "")
     .trim();
+  // Leading ChatGPT writing-block chrome ("Writing", "ChatGPT said:") —
+  // GptRun-cover-20261204T174503Z REPLY_HEAD started with "Writing\n\n\nDear…".
+  for (let i = 0; i < 6; i++) {
+    const next = t
+      .replace(/^(chatgpt(\s+said)?[:\s]*)+/i, "")
+      .replace(/^(writing|thinking|searching|researching|analyzing|working)\s*/i, "")
+      .replace(/^\n+/, "")
+      .trim();
+    if (next === t) break;
+    t = next;
+  }
+  t = stripTrailingChatGptFollowups(t);
+  return t.trim();
 }
 
 async function persistCoverLetterWordAndPdf(text, company) {
