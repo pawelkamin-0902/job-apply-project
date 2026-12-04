@@ -18002,7 +18002,25 @@ function coverLetterFilesStatus(data) {
     .filter(Boolean)
     .map((p) => String(p).split(/[\\/]/).pop());
   if (!names.length) return "";
-  return ` Saved Word + PDF: ${names.join(", ")}.`;
+  const folder = data && data.saved_dir ? String(data.saved_dir) : "";
+  return folder
+    ? ` Word + PDF (${names.join(", ")}) in ${folder}`
+    : ` Word + PDF: ${names.join(", ")}.`;
+}
+
+async function finishCoverLetterWithFiles(text, company, { quiet = false, resultEl = null, statusPrefix = "" } = {}) {
+  el("coverLetter").value = text;
+  if (!quiet && resultEl) resultEl.textContent = "Saving cover letter Word + PDF to company folder...";
+  const files = await persistCoverLetterWordAndPdf(text, company);
+  const fileNote = coverLetterFilesStatus(files);
+  const msg = `${statusPrefix || "Cover letter generated."}${fileNote} (no Render needed).`;
+  if (!quiet && resultEl) resultEl.textContent = msg;
+  await publishPanelFieldUpdate(myTabId, {
+    coverLetter: text,
+    generateStatus: quiet ? undefined : msg,
+    switchToTab: "tab-resume",
+  });
+  return { text, files };
 }
 
 async function generateCoverLetterText({ statusEl = null, quiet = false } = {}) {
@@ -18017,8 +18035,8 @@ async function generateCoverLetterText({ statusEl = null, quiet = false } = {}) 
     throw new Error("Fill in company and job description first.");
   }
 
-  // Tailor mode → Resume JSON. Uploaded-resume mode → plain text from the selected file
-  // (same grounding Auto Fill already uses). Cover letter UI is shared across both modes.
+  // Tailor mode → Resume JSON. Uploaded-resume mode → plain text from the selected file.
+  // Same Generate cover letter button for both; always ends with Word+PDF in the company folder.
   let resume = null;
   let resume_text = null;
   if (isUploadedResumeMode()) {
@@ -18041,29 +18059,23 @@ async function generateCoverLetterText({ statusEl = null, quiet = false } = {}) 
   }
 
   const body = { company, job_description, job_url, resume, resume_text };
-  const { provider: providerValue } = await apiFetch("/settings");
+  const settings = await apiFetch("/settings");
+  const providerValue = settings.provider;
+  const deleteConversation = settings.delete_gpt_conversations !== false;
 
-  if (providerValue === "gpt") {
-    if (!quiet && resultEl) resultEl.textContent = "Building cover letter prompt...";
-    const promptData = await apiFetch("/cover-letter-prompt-preview", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-    lastSavedDir = promptData.saved_dir;
-    lastSavedDirCompany = company;
-    const combined = `${promptData.system_prompt}\n\n${promptData.user_message}`;
-    await navigator.clipboard.writeText(combined);
-    throw new Error(
-      'Provider is GPT (manual): cover letter prompt copied to clipboard. Paste into ChatGPT, then paste the plain-text reply into Cover letter.'
-    );
-  }
-
-  if (providerValue === "gpt-auto" || providerValue === "gpt-auto-headless") {
+  // Cover letter always goes through ChatGPT for gpt / gpt-auto / gpt-auto-headless:
+  // open tab → paste prompt → take reply → write cover_letter.docx + cover_letter.pdf.
+  // Manual "gpt" used to only copy the clipboard and stop — that left no Word/PDF.
+  if (
+    providerValue === "gpt" ||
+    providerValue === "gpt-auto" ||
+    providerValue === "gpt-auto-headless"
+  ) {
     const isHeadless = providerValue === "gpt-auto-headless";
     if (!quiet && resultEl) {
       resultEl.textContent = isHeadless
         ? "Generating cover letter (headless ChatGPT)..."
-        : "Generating cover letter via ChatGPT tab...";
+        : "Opening ChatGPT and pasting cover letter prompt...";
     }
     const promptData = await apiFetch("/cover-letter-prompt-preview", {
       method: "POST",
@@ -18072,10 +18084,8 @@ async function generateCoverLetterText({ statusEl = null, quiet = false } = {}) 
     lastSavedDir = promptData.saved_dir;
     lastSavedDirCompany = company;
     const combined = `${promptData.system_prompt}\n\n${promptData.user_message}`;
-    const { delete_gpt_conversations: deleteConversation = true } = await apiFetch("/settings");
     const coverBaseStatus =
-      (resultEl && resultEl.textContent) || "Generating cover letter via ChatGPT tab...";
-    // Same shared runChatGptPrompt as resume Generate JSON / Auto Fill answers.
+      (resultEl && resultEl.textContent) || "Generating cover letter via ChatGPT...";
     const rawResponse = isHeadless
       ? await runChatGptPromptHeadless(combined, deleteConversation)
       : await runChatGptPrompt(combined, deleteConversation, (step) => {
@@ -18087,18 +18097,7 @@ async function generateCoverLetterText({ statusEl = null, quiet = false } = {}) 
     if (text.length < 40) {
       throw new Error("ChatGPT cover letter reply was too short.");
     }
-    el("coverLetter").value = text;
-    if (!quiet && resultEl) resultEl.textContent = "Saving cover letter Word + PDF...";
-    const files = await persistCoverLetterWordAndPdf(text, company);
-    const fileNote = coverLetterFilesStatus(files);
-    if (!quiet && resultEl) {
-      resultEl.textContent = `Cover letter generated.${fileNote} Review below.`;
-    }
-    await publishPanelFieldUpdate(myTabId, {
-      coverLetter: text,
-      generateStatus: quiet ? undefined : `Cover letter generated.${fileNote} Review below.`,
-      switchToTab: "tab-resume",
-    });
+    await finishCoverLetterWithFiles(text, company, { quiet, resultEl });
     return text;
   }
 
@@ -18106,16 +18105,22 @@ async function generateCoverLetterText({ statusEl = null, quiet = false } = {}) 
   const data = await apiFetch("/generate-cover-letter", { method: "POST", body: JSON.stringify(body) });
   lastSavedDir = data.saved_dir;
   lastSavedDirCompany = company;
-  el("coverLetter").value = data.text;
-  // /generate-cover-letter already writes Word+PDF; if paths missing, persist again.
   let fileNote = coverLetterFilesStatus(data);
-  if (!fileNote) {
-    if (!quiet && resultEl) resultEl.textContent = "Saving cover letter Word + PDF...";
-    const files = await persistCoverLetterWordAndPdf(data.text, company);
-    fileNote = coverLetterFilesStatus(files);
-  }
-  if (!quiet && resultEl) {
-    resultEl.textContent = `Cover letter generated.${formatApiCostLine(data)}${fileNote} Review below.`;
+  if (fileNote) {
+    el("coverLetter").value = data.text;
+    const msg = `Cover letter generated.${formatApiCostLine(data)}${fileNote} (no Render needed).`;
+    if (!quiet && resultEl) resultEl.textContent = msg;
+    await publishPanelFieldUpdate(myTabId, {
+      coverLetter: data.text,
+      generateStatus: quiet ? undefined : msg,
+      switchToTab: "tab-resume",
+    });
+  } else {
+    await finishCoverLetterWithFiles(data.text, company, {
+      quiet,
+      resultEl,
+      statusPrefix: `Cover letter generated.${formatApiCostLine(data)}`,
+    });
   }
   return data.text;
 }
