@@ -7518,6 +7518,17 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       (element.getAttribute("data-automation-id") === "searchBox" ||
         element.getAttribute("data-uxi-widget-type") === "selectinput" ||
         Boolean(element.closest && element.closest('[data-automation-id="multiSelectContainer"]')));
+    // Workable QA illustrated-input: `.value` is type-to-filter text only until React commits
+    // the hidden mirror (apply-workable-com-20261204T173741Z: "B2B contract" shown, still required).
+    const isWorkableQaFilter =
+      typeof isWorkableQaSelect === "function" && isWorkableQaSelect(element);
+    if (isWorkableQaFilter) {
+      if (typeof workableQaSelectCommitted === "function" && workableQaSelectCommitted(element)) {
+        const v = String(element.value || "").trim();
+        if (v && !isGenericSelectPlaceholder(v)) return v;
+      }
+      return "";
+    }
     if (
       !reactSelectFilter &&
       !ukgSelectFilterOpen &&
@@ -7571,6 +7582,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       return true;
     }
     if (isReactSelectAlreadySet(element, desiredText)) return true;
+    // Workable: typed filter text ≠ selected. Require hidden QA_* mirror + no data-error
+    // (apply-workable-com-20261204T173741Z).
+    if (typeof isWorkableQaSelect === "function" && isWorkableQaSelect(element)) {
+      if (typeof workableQaSelectCommitted === "function" && !workableQaSelectCommitted(element)) {
+        return false;
+      }
+    }
     // UKG Ultimate Country/etc.: open menu + typed filter is not a commit
     // (apply-ukg-com-20261201T182254Z).
     if (
@@ -8989,6 +9007,10 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     const isUnusableOptionText = (text) => {
       const t = (text || "").trim();
       if (!t) return true;
+      // Workable validation copy was scraped as the only "option" (apply-workable-com-20261204T173741Z).
+      if (/^this field is required\.?$/i.test(t) || /^please select(\s+an?\s+option)?\.?$/i.test(t)) {
+        return true;
+      }
       return /^(loading(\.{0,3}|…)?|searching(\.{0,3}|…)?|no options?( found)?|no matches?( found)?|type to search|start typing)/i.test(t);
     };
 
@@ -9352,6 +9374,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       return false;
     }
     await commitComboboxOption(match, controlEl || element);
+    // Workable React commits the hidden QA_* mirror asynchronously after the option click.
+    if (typeof isWorkableQaSelect === "function" && isWorkableQaSelect(element)) {
+      for (let wait = 0; wait < 8; wait++) {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        if (comboboxValueCommitted(element, desiredText)) break;
+      }
+    }
     let committed = comboboxValueCommitted(element, desiredText);
     if (!committed && isLocationAutocomplete) {
       const typed = String(element.value || "").trim().toLowerCase();
@@ -9363,7 +9392,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         `[Auto Fill][location] committed "${reactSelectDisplayValue(element) || element.value}" for query "${desiredText}"`
       );
     }
-    return committed;
+    // Leaving typed filter text in a Workable/illustrated combobox looks "selected" but
+    // submit still says required (apply-workable-com-20261204T173741Z).
+    if (!committed) {
+      revertTypedFilter();
+      return false;
+    }
+    return true;
   }
 
   // Ashby custom-question selects render as `_inputContainer_*` > input[role=combobox] plus a
@@ -9454,6 +9489,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       for (const o of options) {
         const text = (o.textContent || "").trim();
         if (!text || text.length > 80 || isGenericSelectPlaceholder(text) || seen.has(text)) continue;
+        // Workable error banners sit near the listbox and were treated as the only option
+        // (apply-workable-com-20261204T173741Z: open/fill attempt -> "This field is required.").
+        if (/^this field is required\.?$/i.test(text) || /^please select(\s+an?\s+option)?\.?$/i.test(text)) {
+          continue;
+        }
         seen.add(text);
         labels.push(text);
       }
@@ -14318,6 +14358,17 @@ async function fillGeneratedAnswersInPage(answers) {
       (element.getAttribute("data-automation-id") === "searchBox" ||
         element.getAttribute("data-uxi-widget-type") === "selectinput" ||
         Boolean(element.closest && element.closest('[data-automation-id="multiSelectContainer"]')));
+    // Workable QA illustrated-input: `.value` is type-to-filter text only until React commits
+    // the hidden mirror (apply-workable-com-20261204T173741Z: "B2B contract" shown, still required).
+    const isWorkableQaFilter =
+      typeof isWorkableQaSelect === "function" && isWorkableQaSelect(element);
+    if (isWorkableQaFilter) {
+      if (typeof workableQaSelectCommitted === "function" && workableQaSelectCommitted(element)) {
+        const v = String(element.value || "").trim();
+        if (v && !isGenericSelectPlaceholder(v)) return v;
+      }
+      return "";
+    }
     if (
       !reactSelectFilter &&
       !ukgSelectFilterOpen &&
@@ -14521,6 +14572,13 @@ async function fillGeneratedAnswersInPage(answers) {
       return true;
     }
     if (isReactSelectAlreadySet(element, desiredText)) return true;
+    // Workable: typed filter text ≠ selected. Require hidden QA_* mirror + no data-error
+    // (apply-workable-com-20261204T173741Z).
+    if (typeof isWorkableQaSelect === "function" && isWorkableQaSelect(element)) {
+      if (typeof workableQaSelectCommitted === "function" && !workableQaSelectCommitted(element)) {
+        return false;
+      }
+    }
     // UKG Ultimate Country/etc.: open menu + typed filter is not a commit
     // (apply-ukg-com-20261201T182254Z).
     if (
@@ -15633,6 +15691,10 @@ async function fillGeneratedAnswersInPage(answers) {
     const isUnusableOptionText = (text) => {
       const t = (text || "").trim();
       if (!t) return true;
+      // Workable validation copy was scraped as the only "option" (apply-workable-com-20261204T173741Z).
+      if (/^this field is required\.?$/i.test(t) || /^please select(\s+an?\s+option)?\.?$/i.test(t)) {
+        return true;
+      }
       return /^(loading(\.{0,3}|…)?|searching(\.{0,3}|…)?|no options?( found)?|no matches?( found)?|type to search|start typing)/i.test(t);
     };
 
@@ -15954,6 +16016,13 @@ async function fillGeneratedAnswersInPage(answers) {
       return false;
     }
     await commitComboboxOption(match, controlEl || element);
+    // Workable React commits the hidden QA_* mirror asynchronously after the option click.
+    if (typeof isWorkableQaSelect === "function" && isWorkableQaSelect(element)) {
+      for (let wait = 0; wait < 8; wait++) {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        if (comboboxValueCommitted(element, desiredText)) break;
+      }
+    }
     let committed = comboboxValueCommitted(element, desiredText);
     if (!committed && isLocationAutocomplete) {
       const typed = String(element.value || "").trim().toLowerCase();
@@ -15965,7 +16034,13 @@ async function fillGeneratedAnswersInPage(answers) {
         `[Auto Fill][location] committed "${reactSelectDisplayValue(element) || element.value}" for query "${desiredText}"`
       );
     }
-    return committed;
+    // Leaving typed filter text in a Workable/illustrated combobox looks "selected" but
+    // submit still says required (apply-workable-com-20261204T173741Z).
+    if (!committed) {
+      revertTypedFilter();
+      return false;
+    }
+    return true;
   }
 
   if (window.__afWidgets && typeof window.__afWidgets.waitForWorkdayReady === "function") {

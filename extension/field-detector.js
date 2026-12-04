@@ -268,6 +268,75 @@ function isSmartRecruitersRequiredField(element, host) {
   return null;
 }
 
+// Workable apply.workable.com screening selects (`data-ui=QA_*` + illustrated-input).
+function isWorkableQaSelect(element) {
+  if (!element || !element.closest) return false;
+  if (!/(^|\.)workable\.com$/i.test(location.hostname || "")) return false;
+  if (element.id && /^input_QA_\d+_input$/i.test(element.id)) return true;
+  if (element.closest('[data-ui^="QA_"][data-input-type="select"]')) return true;
+  return Boolean(
+    element.getAttribute &&
+      element.getAttribute("role") === "combobox" &&
+      element.closest('[data-role="illustrated-input"]')
+  );
+}
+
+function workableQaSelectWrap(element) {
+  if (!element || !element.closest) return null;
+  return (
+    element.closest('[data-ui^="QA_"][data-input-type="select"]') ||
+    element.closest('[data-ui^="QA_"]') ||
+    null
+  );
+}
+
+function workableQaNameFromElement(element) {
+  const wrap = workableQaSelectWrap(element);
+  const fromWrap =
+    wrap && wrap.getAttribute && /^QA_/i.test(wrap.getAttribute("data-ui") || "")
+      ? wrap.getAttribute("data-ui")
+      : null;
+  if (fromWrap) return fromWrap;
+  if (element && element.name && /^QA_/i.test(element.name)) return element.name;
+  if (element && element.id) {
+    const m = String(element.id).match(/^input_(QA_\d+)_input$/i);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+function workableQaHiddenMirror(element) {
+  const qaName = workableQaNameFromElement(element);
+  if (!qaName) return null;
+  const wrap = workableQaSelectWrap(element);
+  try {
+    const scoped =
+      wrap &&
+      wrap.querySelector(
+        `input[name="${CSS.escape(qaName)}"][aria-hidden="true"], input[name="${CSS.escape(qaName)}"]`
+      );
+    if (scoped) return scoped;
+    return document.querySelector(
+      `input[name="${CSS.escape(qaName)}"][aria-hidden="true"], input[name="${CSS.escape(qaName)}"]`
+    );
+  } catch {
+    return null;
+  }
+}
+
+// True only when Workable's React select actually committed (hidden mirror has a value and
+// the wrapper is not in data-error). Typed filter text in the visible combobox alone is NOT
+// a commit — apply-workable-com-20261204T173741Z: boxes showed "3+ years" / "B2B contract"
+// while submit still said required / data-error=true.
+function workableQaSelectCommitted(element) {
+  if (!isWorkableQaSelect(element)) return null;
+  const wrap = workableQaSelectWrap(element);
+  if (wrap && wrap.getAttribute("data-error") === "true") return false;
+  const mirror = workableQaHiddenMirror(element);
+  if (!mirror) return false;
+  return Boolean(String(mirror.value || "").trim());
+}
+
 // Workable apply.workable.com screening selects: the visible combobox
 // (`role=combobox` / illustrated-input) has no required/aria-required. Required is on a
 // hidden mirror `<input name="QA_*" required aria-hidden>` plus a `*` sibling of the
