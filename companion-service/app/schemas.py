@@ -384,12 +384,18 @@ class GptRunLogRequest(BaseModel):
     expect_kind: str = "resume"
     log_text: str
     html_snapshots: list[GptRunHtmlSnapshot] = []
+    # Optional: when the extension already has cover-letter text (gpt-auto path), write
+    # cover_letter.docx + cover_letter.pdf here too so a missing /save-cover-letter route
+    # (stale companion process) still leaves Word/PDF in the company folder.
+    cover_letter_text: str | None = None
 
 
 class GptRunLogResponse(BaseModel):
     ok: bool
     saved_dir: str
     saved: list[str]
+    cover_letter_docx_path: str | None = None
+    cover_letter_pdf_path: str | None = None
 
 
 # Logged locally (one JSON line per application, in a shared per-person/per-day file - see

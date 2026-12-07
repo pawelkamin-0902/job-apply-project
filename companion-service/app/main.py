@@ -1021,7 +1021,25 @@ async def gpt_run_log(
         html_path.write_text(meta + html, encoding="utf-8")
         saved.append(html_path.name)
 
-    return GptRunLogResponse(ok=True, saved_dir=str(save_dir), saved=saved)
+    cover_docx_path = None
+    cover_pdf_path = None
+    if body.cover_letter_text and body.cover_letter_text.strip():
+        letter = normalize_cover_letter_text(body.cover_letter_text)
+        if len(letter) >= 40:
+            (save_dir / "cover_letter.txt").write_text(letter, encoding="utf-8")
+            cover_docx_path, cover_pdf_path = _write_cover_letter_files(save_dir, letter)
+            if cover_docx_path:
+                saved.append(cover_docx_path.name)
+            if cover_pdf_path:
+                saved.append(cover_pdf_path.name)
+
+    return GptRunLogResponse(
+        ok=True,
+        saved_dir=str(save_dir),
+        saved=saved,
+        cover_letter_docx_path=str(cover_docx_path) if cover_docx_path else None,
+        cover_letter_pdf_path=str(cover_pdf_path) if cover_pdf_path else None,
+    )
 
 
 @app.post("/portal-log", response_model=PortalLogResponse, dependencies=[Depends(verify_token)])

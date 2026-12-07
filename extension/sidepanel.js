@@ -18146,19 +18146,119 @@ function stripCoverLetterMarkdown(text) {
   return t.trim();
 }
 
-async function persistCoverLetterWordAndPdf(text, company) {
-  const reuseDir = company === lastSavedDirCompany ? lastSavedDir : null;
-  const data = await apiFetch("/save-cover-letter", {
+async function buildResumeStubForCoverPersist() {
+  // Used only when /save-cover-letter is missing (stale companion) and we fall back to
+  // /render, which still requires a resume JSON even though we only need cover Word/PDF.
+  const fromPanel = parseResumeJsonFromPanel();
+  if (fromPanel && typeof fromPanel === "object" && Array.isArray(fromPanel.experience)) {
+    return fromPanel;
+  }
+  const profile = await apiFetch("/profile");
+  const c = (profile && profile.contact) || {};
+  const exp = ((profile && profile.experience) || []).slice(0, 3).map((e) => ({
+    title: (e && e.title) || "Role",
+    company: (e && e.company) || "Company",
+    location: (e && e.location) || null,
+    dates: [e && e.start_date, e && e.end_date].filter(Boolean).join(" – ") || "Present",
+    bullets: e && Array.isArray(e.bullets) && e.bullets.length ? e.bullets : ["—"],
+  }));
+  if (!exp.length) {
+    exp.push({ title: "Professional", company: "—", dates: "—", bullets: ["—"] });
+  }
+  const skillList =
+    profile && Array.isArray(profile.skills) && profile.skills.length ? profile.skills : ["—"];
+  return {
+    name: c.name || "Applicant",
+    contact_line: [c.phone, c.email, c.location].filter(Boolean).join(" | "),
+    summary: (profile && profile.summary) || "—",
+    skills: { Skills: skillList },
+    experience: exp,
+    education: ((profile && profile.education) || []).map((e) => ({
+      school: (e && e.school) || "—",
+      degree: (e && e.degree) || "—",
+      location: (e && e.location) || null,
+      dates: [e && e.start_date, e && e.end_date].filter(Boolean).join(" – ") || null,
+    })),
+  };
+}
+
+async function persistCoverLetterViaGptRunLog(text, company) {
+  const data = await apiFetch("/gpt-run-log", {
     method: "POST",
     body: JSON.stringify({
       company,
-      text,
-      saved_dir: reuseDir,
+      job_url: (el("jobUrl") && el("jobUrl").value.trim()) || null,
+      expect_kind: "cover-save",
+      log_text: "cover_letter_text persist (extension fallback)\n",
+      html_snapshots: [],
+      cover_letter_text: text,
     }),
   });
-  lastSavedDir = data.saved_dir;
-  lastSavedDirCompany = company;
+  if (!(data && (data.cover_letter_docx_path || data.cover_letter_pdf_path))) {
+    throw new Error("gpt-run-log did not write cover_letter.docx/pdf");
+  }
   return data;
+}
+
+async function persistCoverLetterViaRender(text, company, reuseDir) {
+  const resume = await buildResumeStubForCoverPersist();
+  const data = await apiFetch("/render", {
+    method: "POST",
+    body: JSON.stringify({
+      resume,
+      company,
+      saved_dir: reuseDir,
+      cover_letter_text: text,
+    }),
+  });
+  if (!(data && (data.cover_letter_docx_path || data.cover_letter_pdf_path))) {
+    throw new Error("Render did not write cover_letter.docx/pdf");
+  }
+  return data;
+}
+
+async function persistCoverLetterWordAndPdf(text, company) {
+  const reuseDir = company === lastSavedDirCompany ? lastSavedDir : null;
+  try {
+    const data = await apiFetch("/save-cover-letter", {
+      method: "POST",
+      body: JSON.stringify({
+        company,
+        text,
+        saved_dir: reuseDir,
+      }),
+    });
+    lastSavedDir = data.saved_dir;
+    lastSavedDirCompany = company;
+    return data;
+  } catch (err) {
+    const msg = err && err.message ? String(err.message) : String(err);
+    const missingRoute = /^404\b/.test(msg) || /not found/i.test(msg);
+    if (!missingRoute) throw err;
+
+    // Stale companion (started before /save-cover-letter existed). Prefer /gpt-run-log
+    // once that build supports cover_letter_text; else /render which already writes cover files.
+    try {
+      const viaLog = await persistCoverLetterViaGptRunLog(text, company);
+      lastSavedDir = viaLog.saved_dir;
+      lastSavedDirCompany = company;
+      return viaLog;
+    } catch {
+      /* try render next */
+    }
+    try {
+      const viaRender = await persistCoverLetterViaRender(text, company, reuseDir);
+      lastSavedDir = viaRender.saved_dir;
+      lastSavedDirCompany = company;
+      return viaRender;
+    } catch (fallbackErr) {
+      const detail = fallbackErr && fallbackErr.message ? fallbackErr.message : String(fallbackErr);
+      throw new Error(
+        `Cover letter text is ready, but Word/PDF were not saved (${msg}). ` +
+          `Restart companion start.bat so /save-cover-letter is loaded. Fallback also failed: ${detail}`
+      );
+    }
+  }
 }
 
 function coverLetterFilesStatus(data) {
