@@ -8387,6 +8387,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       }
       try {
         if (element.getAttribute("data-af-places-lock") !== "1") {
+          element.readOnly = true;
           element.setAttribute("data-af-places-lock", "1");
           const blockReopen = (ev) => {
             if (element.getAttribute("data-af-places-committed") !== "1") return;
@@ -8411,6 +8412,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       }
       if (element.getAttribute("aria-expanded") === "true") {
         try {
+          for (const portal of document.querySelectorAll("[data-floating-ui-portal]")) {
+            for (const btn of portal.querySelectorAll("button")) {
+              if (/^dismiss$/i.test(String(btn.textContent || "").trim()) || btn.tabIndex === -1) {
+                btn.click();
+              }
+            }
+          }
           const sink =
             document.querySelector("#_systemfield_name, input.ashby-application-form-input-text") ||
             document.body;
@@ -8840,15 +8848,33 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         /* ignore */
       }
       if (ashbyLoc) {
-        // Keep the committed place, close the list without Escape, and block later focus from
-        // reopening it (20261210T071048Z: settled expanded=false then dropdown open again
-        // with value still Masovian — something refocused the input during later fills/GPT).
+        // Keep committed place. Escape clears it. Focus-lock alone is not enough — Ashby can
+        // reopen the floating list later with value intact (20261210T071356Z locked=1 still
+        // aria-expanded=true). Use: readOnly + Floating-UI Dismiss click + watch/re-close.
+        const clickAshbyFloatingDismiss = () => {
+          try {
+            for (const portal of document.querySelectorAll("[data-floating-ui-portal]")) {
+              const buttons = portal.querySelectorAll("button");
+              for (const btn of buttons) {
+                const label = String(btn.textContent || btn.getAttribute("aria-label") || "").trim();
+                if (/^dismiss$/i.test(label) || btn.tabIndex === -1) {
+                  btn.click();
+                  return true;
+                }
+              }
+            }
+          } catch {
+            /* ignore */
+          }
+          return false;
+        };
         const outsideCloseAshbyMenu = () => {
           try {
             element.blur();
           } catch {
             /* ignore */
           }
+          if (clickAshbyFloatingDismiss()) return;
           const sink =
             document.querySelector(
               "#_systemfield_name, input.ashby-application-form-input-text, textarea.ashby-application-form-input-textarea"
@@ -8875,7 +8901,14 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           };
           try {
             if (typeof PointerEvent === "function") {
-              sink.dispatchEvent(new PointerEvent("pointerdown", { ...opts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+              sink.dispatchEvent(
+                new PointerEvent("pointerdown", {
+                  ...opts,
+                  pointerId: 1,
+                  pointerType: "mouse",
+                  isPrimary: true,
+                })
+              );
             }
             sink.dispatchEvent(new MouseEvent("mousedown", opts));
             if (typeof PointerEvent === "function") {
@@ -8897,7 +8930,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           }
         };
         const lockAshbyLocationCombobox = (el) => {
-          if (!el || el.getAttribute("data-af-places-lock") === "1") return;
+          if (!el) return;
+          try {
+            el.readOnly = true;
+          } catch {
+            /* ignore */
+          }
+          if (el.getAttribute("data-af-places-lock") === "1") return;
           el.setAttribute("data-af-places-lock", "1");
           const blockReopen = (ev) => {
             if (el.getAttribute("data-af-places-committed") !== "1") return;
@@ -8912,10 +8951,12 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
             } catch {
               /* ignore */
             }
+            clickAshbyFloatingDismiss();
           };
           el.addEventListener("focus", blockReopen, true);
           el.addEventListener("focusin", blockReopen, true);
           el.addEventListener("mousedown", blockReopen, true);
+          el.addEventListener("click", blockReopen, true);
           try {
             const wrap =
               (el.closest && el.closest("[class*='_inputContainer'], [class*='inputContainer']")) ||
@@ -8925,15 +8966,63 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
               toggle.addEventListener("mousedown", blockReopen, true);
               toggle.addEventListener("click", blockReopen, true);
             }
+            const label =
+              (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) ||
+              (el.closest && el.closest(".ashby-application-form-field-entry") &&
+                el.closest(".ashby-application-form-field-entry").querySelector("label"));
+            if (label) {
+              label.addEventListener("mousedown", blockReopen, true);
+              label.addEventListener("click", blockReopen, true);
+            }
           } catch {
             /* ignore */
+          }
+          // If Ashby reopens the list without a focus event, force-close for a few minutes.
+          if (!el.__afPlacesWatch) {
+            el.__afPlacesWatch = setInterval(() => {
+              try {
+                if (!el.isConnected) {
+                  clearInterval(el.__afPlacesWatch);
+                  el.__afPlacesWatch = null;
+                  return;
+                }
+                if (el.getAttribute("data-af-places-committed") !== "1") return;
+                if (document.activeElement === el) {
+                  try {
+                    el.blur();
+                  } catch {
+                    /* ignore */
+                  }
+                }
+                if (el.getAttribute("aria-expanded") === "true") {
+                  clickAshbyFloatingDismiss();
+                  outsideCloseAshbyMenu();
+                  try {
+                    el.blur();
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              } catch {
+                /* ignore */
+              }
+            }, 200);
+            setTimeout(() => {
+              try {
+                if (el.__afPlacesWatch) clearInterval(el.__afPlacesWatch);
+                el.__afPlacesWatch = null;
+              } catch {
+                /* ignore */
+              }
+            }, 180000);
           }
         };
         lockAshbyLocationCombobox(element);
         outsideCloseAshbyMenu();
         await sleep(150);
         if (element.getAttribute("aria-expanded") === "true") {
-          log("5b menu still open — outside click retry (no Escape)");
+          log("5b menu still open — dismiss/outside retry (no Escape)");
+          clickAshbyFloatingDismiss();
           outsideCloseAshbyMenu();
           await sleep(120);
         }
@@ -8942,7 +9031,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           log(`5c WARN value lost after dismiss input="${still}"`);
         } else {
           log(
-            `5c settled input="${still}" expanded=${element.getAttribute("aria-expanded")} locked=1`
+            `5c settled input="${still}" expanded=${element.getAttribute("aria-expanded")} locked=1 readonly=1`
           );
         }
       } else {
@@ -15829,6 +15918,7 @@ async function fillGeneratedAnswersInPage(answers) {
       }
       try {
         if (element.getAttribute("data-af-places-lock") !== "1") {
+          element.readOnly = true;
           element.setAttribute("data-af-places-lock", "1");
           const blockReopen = (ev) => {
             if (element.getAttribute("data-af-places-committed") !== "1") return;
@@ -15853,6 +15943,13 @@ async function fillGeneratedAnswersInPage(answers) {
       }
       if (element.getAttribute("aria-expanded") === "true") {
         try {
+          for (const portal of document.querySelectorAll("[data-floating-ui-portal]")) {
+            for (const btn of portal.querySelectorAll("button")) {
+              if (/^dismiss$/i.test(String(btn.textContent || "").trim()) || btn.tabIndex === -1) {
+                btn.click();
+              }
+            }
+          }
           const sink =
             document.querySelector("#_systemfield_name, input.ashby-application-form-input-text") ||
             document.body;
@@ -16282,15 +16379,33 @@ async function fillGeneratedAnswersInPage(answers) {
         /* ignore */
       }
       if (ashbyLoc) {
-        // Keep the committed place, close the list without Escape, and block later focus from
-        // reopening it (20261210T071048Z: settled expanded=false then dropdown open again
-        // with value still Masovian — something refocused the input during later fills/GPT).
+        // Keep committed place. Escape clears it. Focus-lock alone is not enough — Ashby can
+        // reopen the floating list later with value intact (20261210T071356Z locked=1 still
+        // aria-expanded=true). Use: readOnly + Floating-UI Dismiss click + watch/re-close.
+        const clickAshbyFloatingDismiss = () => {
+          try {
+            for (const portal of document.querySelectorAll("[data-floating-ui-portal]")) {
+              const buttons = portal.querySelectorAll("button");
+              for (const btn of buttons) {
+                const label = String(btn.textContent || btn.getAttribute("aria-label") || "").trim();
+                if (/^dismiss$/i.test(label) || btn.tabIndex === -1) {
+                  btn.click();
+                  return true;
+                }
+              }
+            }
+          } catch {
+            /* ignore */
+          }
+          return false;
+        };
         const outsideCloseAshbyMenu = () => {
           try {
             element.blur();
           } catch {
             /* ignore */
           }
+          if (clickAshbyFloatingDismiss()) return;
           const sink =
             document.querySelector(
               "#_systemfield_name, input.ashby-application-form-input-text, textarea.ashby-application-form-input-textarea"
@@ -16317,7 +16432,14 @@ async function fillGeneratedAnswersInPage(answers) {
           };
           try {
             if (typeof PointerEvent === "function") {
-              sink.dispatchEvent(new PointerEvent("pointerdown", { ...opts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+              sink.dispatchEvent(
+                new PointerEvent("pointerdown", {
+                  ...opts,
+                  pointerId: 1,
+                  pointerType: "mouse",
+                  isPrimary: true,
+                })
+              );
             }
             sink.dispatchEvent(new MouseEvent("mousedown", opts));
             if (typeof PointerEvent === "function") {
@@ -16339,7 +16461,13 @@ async function fillGeneratedAnswersInPage(answers) {
           }
         };
         const lockAshbyLocationCombobox = (el) => {
-          if (!el || el.getAttribute("data-af-places-lock") === "1") return;
+          if (!el) return;
+          try {
+            el.readOnly = true;
+          } catch {
+            /* ignore */
+          }
+          if (el.getAttribute("data-af-places-lock") === "1") return;
           el.setAttribute("data-af-places-lock", "1");
           const blockReopen = (ev) => {
             if (el.getAttribute("data-af-places-committed") !== "1") return;
@@ -16354,10 +16482,12 @@ async function fillGeneratedAnswersInPage(answers) {
             } catch {
               /* ignore */
             }
+            clickAshbyFloatingDismiss();
           };
           el.addEventListener("focus", blockReopen, true);
           el.addEventListener("focusin", blockReopen, true);
           el.addEventListener("mousedown", blockReopen, true);
+          el.addEventListener("click", blockReopen, true);
           try {
             const wrap =
               (el.closest && el.closest("[class*='_inputContainer'], [class*='inputContainer']")) ||
@@ -16367,15 +16497,63 @@ async function fillGeneratedAnswersInPage(answers) {
               toggle.addEventListener("mousedown", blockReopen, true);
               toggle.addEventListener("click", blockReopen, true);
             }
+            const label =
+              (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) ||
+              (el.closest && el.closest(".ashby-application-form-field-entry") &&
+                el.closest(".ashby-application-form-field-entry").querySelector("label"));
+            if (label) {
+              label.addEventListener("mousedown", blockReopen, true);
+              label.addEventListener("click", blockReopen, true);
+            }
           } catch {
             /* ignore */
+          }
+          // If Ashby reopens the list without a focus event, force-close for a few minutes.
+          if (!el.__afPlacesWatch) {
+            el.__afPlacesWatch = setInterval(() => {
+              try {
+                if (!el.isConnected) {
+                  clearInterval(el.__afPlacesWatch);
+                  el.__afPlacesWatch = null;
+                  return;
+                }
+                if (el.getAttribute("data-af-places-committed") !== "1") return;
+                if (document.activeElement === el) {
+                  try {
+                    el.blur();
+                  } catch {
+                    /* ignore */
+                  }
+                }
+                if (el.getAttribute("aria-expanded") === "true") {
+                  clickAshbyFloatingDismiss();
+                  outsideCloseAshbyMenu();
+                  try {
+                    el.blur();
+                  } catch {
+                    /* ignore */
+                  }
+                }
+              } catch {
+                /* ignore */
+              }
+            }, 200);
+            setTimeout(() => {
+              try {
+                if (el.__afPlacesWatch) clearInterval(el.__afPlacesWatch);
+                el.__afPlacesWatch = null;
+              } catch {
+                /* ignore */
+              }
+            }, 180000);
           }
         };
         lockAshbyLocationCombobox(element);
         outsideCloseAshbyMenu();
         await sleep(150);
         if (element.getAttribute("aria-expanded") === "true") {
-          log("5b menu still open — outside click retry (no Escape)");
+          log("5b menu still open — dismiss/outside retry (no Escape)");
+          clickAshbyFloatingDismiss();
           outsideCloseAshbyMenu();
           await sleep(120);
         }
@@ -16384,7 +16562,7 @@ async function fillGeneratedAnswersInPage(answers) {
           log(`5c WARN value lost after dismiss input="${still}"`);
         } else {
           log(
-            `5c settled input="${still}" expanded=${element.getAttribute("aria-expanded")} locked=1`
+            `5c settled input="${still}" expanded=${element.getAttribute("aria-expanded")} locked=1 readonly=1`
           );
         }
       } else {
