@@ -331,6 +331,8 @@ def build_batch_answer_system_prompt() -> str:
         "\"worked at this company → No\" answer for those.\n\n"
         "Lived in the US / Canada / another country for N months: use contact/location history; "
         "if the profile only shows Poland/EU residence and nothing else, answer No.\n\n"
+        "When a question states MAX N CHARACTERS, the answer string MUST be at most N characters "
+        "(spaces count). Prefer one short sentence; never write a paragraph for a short-cap field.\n\n"
         f"{_BATCH_ANSWER_SCHEMA_CONTRACT}"
     )
 
@@ -343,6 +345,7 @@ def build_batch_answer_user_message(
     resume: dict | None = None,
     options_per_question: list[list[str] | None] | None = None,
     multi_per_question: list[bool] | None = None,
+    max_length_per_question: list[int | None] | None = None,
     profile: dict | None = None,
     resume_text: str | None = None,
 ) -> str:
@@ -350,17 +353,25 @@ def build_batch_answer_user_message(
     for i, q in enumerate(questions):
         opts = options_per_question[i] if options_per_question and i < len(options_per_question) else None
         multi = bool(multi_per_question[i]) if multi_per_question and i < len(multi_per_question) else False
+        max_len = None
+        if max_length_per_question and i < len(max_length_per_question):
+            raw_max = max_length_per_question[i]
+            if isinstance(raw_max, int) and 0 < raw_max < 5000:
+                max_len = raw_max
+        limit_note = f"\n   MAX {max_len} CHARACTERS (hard limit — answer must fit)." if max_len else ""
         if opts:
             opt_text = "; ".join(opts)
             if multi:
                 lines.append(
-                    f"{i + 1}. {q}\n"
+                    f"{i + 1}. {q}{limit_note}\n"
                     f"   OPTIONS (select ALL that apply; join chosen labels with \", \"): {opt_text}"
                 )
             else:
-                lines.append(f"{i + 1}. {q}\n   OPTIONS (pick exactly one): {opt_text}")
+                lines.append(
+                    f"{i + 1}. {q}{limit_note}\n   OPTIONS (pick exactly one): {opt_text}"
+                )
         else:
-            lines.append(f"{i + 1}. {q}")
+            lines.append(f"{i + 1}. {q}{limit_note}")
     numbered = "\n".join(lines)
     bank_text = (
         "\n".join(f"{i}. Q: {entry['question']}\n   A: {entry['answer']}" for i, entry in enumerate(qa_bank))
@@ -377,6 +388,15 @@ def build_batch_answer_user_message(
             '"select ALL that apply" questions, put multiple labels in one answer string '
             'separated by ", ".\n'
         )
+    limit_note = ""
+    if max_length_per_question and any(
+        isinstance(n, int) and 0 < n < 5000 for n in max_length_per_question
+    ):
+        limit_note = (
+            "\nQuestions marked MAX N CHARACTERS have a hard HTML maxlength — keep those "
+            "answers under N characters (count every letter and space). One short sentence beats "
+            "a long essay that will be cut off.\n"
+        )
     return (
         f"SAVED Q&A BANK:\n{bank_text}\n\n"
         f"{_profile_contact_block(profile)}"
@@ -386,7 +406,8 @@ def build_batch_answer_user_message(
         f"{job_description or '(not provided)'}\n\n"
         "APPLICATION QUESTIONS (answer each one, in this exact order):\n"
         f"{numbered}\n"
-        f"{select_note}\n"
+        f"{select_note}"
+        f"{limit_note}\n"
         "Write the answers now."
     )
 

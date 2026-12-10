@@ -625,6 +625,7 @@ async def prompt_preview_answers(
             resume=body.resume,
             options_per_question=body.options_per_question,
             multi_per_question=body.multi_per_question,
+            max_length_per_question=body.max_length_per_question,
             profile=profile.model_dump(),
             resume_text=body.resume_text,
         ),

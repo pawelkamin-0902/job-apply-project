@@ -272,8 +272,17 @@ function isSmartRecruitersRequiredField(element, host) {
 function isWorkableQaSelect(element) {
   if (!element || !element.closest) return false;
   if (!/(^|\.)workable\.com$/i.test(location.hostname || "")) return false;
-  if (element.id && /^input_QA_\d+_input$/i.test(element.id)) return true;
-  if (element.closest('[data-ui^="QA_"][data-input-type="select"]')) return true;
+  // CA_* = custom application questions (English Level, etc.); QA_* = screening.
+  // Same illustrated combobox + hidden mirror pattern — apply-workable-com-20261210T061532Z
+  // English Level (CA_2566) never committed because helpers only looked for QA_*.
+  if (element.id && /^input_(QA|CA)_\d+_input$/i.test(element.id)) return true;
+  if (
+    element.closest(
+      '[data-ui^="QA_"][data-input-type="select"], [data-ui^="CA_"][data-input-type="select"]'
+    )
+  ) {
+    return true;
+  }
   return Boolean(
     element.getAttribute &&
       element.getAttribute("role") === "combobox" &&
@@ -284,8 +293,10 @@ function isWorkableQaSelect(element) {
 function workableQaSelectWrap(element) {
   if (!element || !element.closest) return null;
   return (
-    element.closest('[data-ui^="QA_"][data-input-type="select"]') ||
-    element.closest('[data-ui^="QA_"]') ||
+    element.closest(
+      '[data-ui^="QA_"][data-input-type="select"], [data-ui^="CA_"][data-input-type="select"]'
+    ) ||
+    element.closest('[data-ui^="QA_"], [data-ui^="CA_"]') ||
     null
   );
 }
@@ -293,13 +304,13 @@ function workableQaSelectWrap(element) {
 function workableQaNameFromElement(element) {
   const wrap = workableQaSelectWrap(element);
   const fromWrap =
-    wrap && wrap.getAttribute && /^QA_/i.test(wrap.getAttribute("data-ui") || "")
+    wrap && wrap.getAttribute && /^(QA|CA)_/i.test(wrap.getAttribute("data-ui") || "")
       ? wrap.getAttribute("data-ui")
       : null;
   if (fromWrap) return fromWrap;
-  if (element && element.name && /^QA_/i.test(element.name)) return element.name;
+  if (element && element.name && /^(QA|CA)_/i.test(element.name)) return element.name;
   if (element && element.id) {
-    const m = String(element.id).match(/^input_(QA_\d+)_input$/i);
+    const m = String(element.id).match(/^input_((?:QA|CA)_\d+)_input$/i);
     if (m) return m[1];
   }
   return null;
@@ -350,18 +361,20 @@ function isWorkableRequiredField(element, host) {
   if (!/(^|\.)workable\.com$/i.test(location.hostname || "")) return null;
 
   const wrap =
-    el.closest('[data-ui^="QA_"]') ||
+    el.closest('[data-ui^="QA_"], [data-ui^="CA_"]') ||
     el.closest('[data-input-type="select"]') ||
     (el.closest('[data-role="illustrated-input"]') &&
       el.closest('[data-role="illustrated-input"]').parentElement) ||
     null;
 
   const qaName =
-    (wrap && wrap.getAttribute && /^QA_/i.test(wrap.getAttribute("data-ui") || "")
+    (wrap && wrap.getAttribute && /^(QA|CA)_/i.test(wrap.getAttribute("data-ui") || "")
       ? wrap.getAttribute("data-ui")
       : null) ||
-    (el.name && /^QA_/i.test(el.name) ? el.name : null) ||
-    (el.id && /^(?:input_)?(QA_\d+)/i.test(el.id) ? el.id.replace(/^input_/, "").replace(/_input$/, "") : null);
+    (el.name && /^(QA|CA)_/i.test(el.name) ? el.name : null) ||
+    (el.id && /^(?:input_)?((?:QA|CA)_\d+)/i.test(el.id)
+      ? el.id.replace(/^input_/, "").replace(/_input$/, "")
+      : null);
 
   if (qaName) {
     try {
@@ -2580,15 +2593,45 @@ function fieldSalaryPeriod(label) {
   return null;
 }
 
+// Short form maxlength (Workable text often 127). Ignore unset (-1) and huge caps
+// like cover_letter maxlength=200000 — those are not "keep it under N chars" hints.
+function fieldMaxLength(element) {
+  if (!element) return null;
+  let n = typeof element.maxLength === "number" ? element.maxLength : -1;
+  if (!(n > 0)) {
+    const attr = element.getAttribute && element.getAttribute("maxlength");
+    if (attr && /^\d+$/.test(attr)) n = parseInt(attr, 10);
+  }
+  if (!(n > 0) || n >= 5000) return null;
+  return n;
+}
+
+function fitTextToMaxLength(text, maxLen) {
+  const s = String(text == null ? "" : text);
+  if (!maxLen || maxLen <= 0 || s.length <= maxLen) return s;
+  const cut = s.slice(0, maxLen);
+  const sentence = cut.match(/^[\s\S]*[.!?](?=\s|$)/);
+  if (sentence && sentence[0].trim().length >= Math.min(40, Math.floor(maxLen * 0.45))) {
+    return sentence[0].trim();
+  }
+  const word = cut.replace(/\s+\S*$/, "").trim();
+  if (word.length >= Math.min(20, Math.floor(maxLen * 0.35))) return word;
+  return cut.trim();
+}
+
 function coerceAnswerForField(label, element, answer) {
   const raw = String(answer == null ? "" : answer).trim();
   if (!raw) return raw;
   const numeric = isNumericInputField(element);
-  const maxLen = element && element.maxLength > 0 ? element.maxLength : null;
+  const maxLen = fieldMaxLength(element);
   const fit = (s) => {
     const out = String(s);
     if (maxLen && out.length > maxLen) return null;
     return out;
+  };
+  const finish = (s) => {
+    if (s == null) return null;
+    return maxLen ? fitTextToMaxLength(s, maxLen) : String(s);
   };
 
   if (/notice\s*period/i.test(label) || (/notice/i.test(label) && numeric) || (/\bavailable from\b|\bavailable to start\b/i.test(label) && numeric)) {
@@ -2596,11 +2639,11 @@ function coerceAnswerForField(label, element, answer) {
     // live jobs.ashbyhq.com 20260813T092428Z: GPT picked the right band then coerce rewrote it
     // to "0" and the click missed every option.
     const t = (element && (element.type || element.tagName) || "").toLowerCase();
-    if (/^(radio|checkbox|select-one|select-multiple|select)$/i.test(t)) return raw;
+    if (/^(radio|checkbox|select-one|select-multiple|select)$/i.test(t)) return finish(raw);
     // Free-text notice fields want the full phrase ("7 days"), not a bare day count — confirmed
     // live job-boards.greenhouse.io/easyship 20260813T094934Z: GPT wrote "7 days", coerce
     // stripped it to "7".
-    if (!numeric) return raw;
+    if (!numeric) return finish(raw);
     const days = parseNoticePeriodDays(raw);
     if (days == null) return null;
     return fit(String(days));
@@ -2613,7 +2656,7 @@ function coerceAnswerForField(label, element, answer) {
         const m = raw.replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
         return m ? fit(m[0]) : null;
       }
-      return raw;
+      return finish(raw);
     }
     let amount = parsed.max != null ? parsed.max : parsed.min;
     const wantPeriod = fieldSalaryPeriod(label);
@@ -2645,7 +2688,7 @@ function coerceAnswerForField(label, element, answer) {
     const m = raw.replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
     return m ? fit(m[0]) : null;
   }
-  return raw;
+  return finish(raw);
 }
 
 // Workable (and Chrome UI) language switchers display "English US ‎(English US)‎" with bidi

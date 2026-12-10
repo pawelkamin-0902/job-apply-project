@@ -13172,6 +13172,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           type: element.type || tag,
           canGenerate: false,
           options: optionLabels,
+          maxLength: typeof fieldMaxLength === "function" ? fieldMaxLength(element) : null,
         });
         continue;
       }
@@ -13358,6 +13359,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           type: element.type || tag,
           canGenerate: false,
           options: optionLabels,
+          maxLength: typeof fieldMaxLength === "function" ? fieldMaxLength(element) : null,
         });
         continue;
       }
@@ -13496,6 +13498,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       type: element.type || tag,
       canGenerate,
       gptBatchEligible,
+      maxLength: typeof fieldMaxLength === "function" ? fieldMaxLength(element) : null,
       skipQaMatch: isPhoneDialCodePicker(element) || isFormSpecificCompField(label),
     });
   }
@@ -19399,6 +19402,9 @@ el("autofillBtn").addEventListener("click", async () => {
             company,
             options_per_question: aiCandidates.map((c) => (c.kind === "select" ? c.options : null)),
             multi_per_question: aiCandidates.map((c) => (c.kind === "select" ? Boolean(c.multi) : false)),
+            max_length_per_question: aiCandidates.map((c) =>
+              typeof c.maxLength === "number" && c.maxLength > 0 && c.maxLength < 5000 ? c.maxLength : null
+            ),
             resume: tailoredResume,
             resume_text: uploadedResumeText,
           }),
@@ -19645,6 +19651,9 @@ el("autofillBtn").addEventListener("click", async () => {
               company,
               options_per_question: remCandidates.map((c) => (c.kind === "select" ? c.options : null)),
               multi_per_question: remCandidates.map((c) => (c.kind === "select" ? Boolean(c.multi) : false)),
+              max_length_per_question: remCandidates.map((c) =>
+                typeof c.maxLength === "number" && c.maxLength > 0 && c.maxLength < 5000 ? c.maxLength : null
+              ),
               resume: tailoredResume,
               resume_text: uploadedResumeText,
             }),

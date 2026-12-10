@@ -294,6 +294,9 @@ class BatchAnswerPromptRequest(BaseModel):
     # answer may be several OPTIONS joined by ", ". Confirmed needed for Zoho Recruit
     # screening checkboxes (technologies / design patterns).
     multi_per_question: list[bool] | None = None
+    # Parallel to questions: HTML maxlength when small enough to matter (e.g. Workable 127).
+    # null = no hard char cap for that question.
+    max_length_per_question: list[int | None] | None = None
     resume: dict | None = None
     # Plain text from the selected uploaded resume (non-tailor). See AnswerRequest.resume_text.
     resume_text: str | None = None
