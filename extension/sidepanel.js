@@ -9346,18 +9346,27 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     const hearAboutField =
       (typeof detectCategory === "function" && detectCategory(comboboxFieldLabel(element)) === "hear_about") ||
       /\bfirst find out about this (job|role|position)\b/i.test(comboboxFieldLabel(element) || "");
-    if (hearAboutField && /linkedin/i.test(displayAtStart) && !/^https?:/i.test(displayAtStart)) {
+    if (
+      hearAboutField &&
+      (looksLikeLinkedInSource(displayAtStart) ||
+        (/linkedin/i.test(displayAtStart) && !/^https?:/i.test(displayAtStart)))
+    ) {
       comboboxTrace(element, `skip hear-about LinkedIn already picked -> "${displayAtStart}"`, {});
       return true;
     }
     if (hearAboutField && element.getAttribute) {
       const attempts = Number(element.getAttribute("data-af-hear-about-attempts") || "0") || 0;
-      // Allow async typeahead to run while under the 2-attempt cap; block type-to-filter spam.
-      if (attempts >= 2 && element.getAttribute("data-af-hear-about-tried") === "1") {
-        comboboxTrace(element, `skip hear-about — ${attempts}/2 attempts already used`, {
+      // Cap at 1 — second pass re-typed LinkedIn after Enter already committed "Linkedln"
+      // (paloaltonetworks 20261210T093139Z).
+      if (attempts >= 1 && element.getAttribute("data-af-hear-about-tried") === "1") {
+        comboboxTrace(element, `skip hear-about — ${attempts}/1 attempts already used`, {
           displayAtStart,
         });
-        return Boolean(displayAtStart && !isGenericSelectPlaceholder(displayAtStart));
+        return Boolean(
+          displayAtStart &&
+            !isGenericSelectPlaceholder(displayAtStart) &&
+            looksLikeLinkedInSource(displayAtStart)
+        );
       }
     }
     if (hearAboutField && element.setAttribute) element.setAttribute("data-af-hear-about-tried", "1");
@@ -9761,7 +9770,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           /\bfirst find out about this (job|role|position)\b/i.test(hearLabel)
         ) {
           await dismissOpenGreenhouseComboboxes(element);
-          if (/linkedin/i.test(hearChip) && !/^https?:/i.test(hearChip)) {
+          const chipIsLinkedIn =
+            (window.__afWidgets &&
+              typeof window.__afWidgets.looksLikeLinkedInSource === "function" &&
+              window.__afWidgets.looksLikeLinkedInSource(hearChip)) ||
+            (/\blinked\s*in\b/i.test(String(hearChip || "").replace(/linkedln/gi, "LinkedIn")) &&
+              !/^https?:\/\//i.test(String(hearChip || "")));
+          if (chipIsLinkedIn) {
             console.info(`${tag} hear-about already has LinkedIn chip "${hearChip}" - stop`);
             return true;
           }
@@ -12099,6 +12114,18 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       .join(", ");
   }
 
+  // Workday PANW option text is "Linkedln" (typo) — paloaltonetworks 20261210T093139Z.
+  function looksLikeLinkedInSource(text) {
+    if (window.__afWidgets && typeof window.__afWidgets.looksLikeLinkedInSource === "function") {
+      return window.__afWidgets.looksLikeLinkedInSource(text);
+    }
+    const t = String(text || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!t || /^https?:\/\//i.test(t)) return false;
+    return /\blinked\s*in\b/i.test(t.replace(/linkedln/gi, "LinkedIn"));
+  }
+
   function hearAboutLinkedInOption(optionLabels) {
     const labels = (optionLabels || []).map((o) => String(o || "").trim()).filter(Boolean);
     const usable = (t) => t && !/^https?:\/\//i.test(t);
@@ -12106,7 +12133,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       labels.find((t) => usable(t) && /linkedin\s*post/i.test(t)) ||
       labels.find((t) => usable(t) && /linkedin\s*ad/i.test(t)) ||
       labels.find((t) => usable(t) && /linkedin\s*inmail/i.test(t)) ||
-      labels.find((t) => usable(t) && /linkedin/i.test(t)) ||
+      labels.find((t) => usable(t) && looksLikeLinkedInSource(t)) ||
       null
     );
   }
@@ -13613,7 +13640,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
             continue;
           }
           const cur = reactSelectDisplayValue(element);
-          if (/linkedin/i.test(cur) && !/^https?:/i.test(cur)) {
+          if (looksLikeLinkedInSource(cur)) {
             filled.push({ label, value: cur, source: "learned" });
             continue;
           }
@@ -14000,8 +14027,8 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         optionLabels = smartRecruitersOptionsForLabel(label) || smartRecruitersOptionsForLabel(ownLabel) || [];
       }
       // Workday "How Did You Hear": type LinkedIn → Enter → click first match.
-      // Retry only if still empty, max 2 attempts total (not ~7 via async+React+GPT).
-      // paloaltonetworks 20261201T202409Z.
+      // One attempt; Enter often commits Workday's misspelled "Linkedln" chip
+      // (paloaltonetworks 20261210T093139Z — two 6s retries + unmatched+already-set).
       if (detectCategory(label) === "hear_about" || detectCategory(ownLabel) === "hear_about") {
         if (element.setAttribute) element.setAttribute("data-af-hear-about-tried", "1");
         let hearOk = false;
@@ -14021,10 +14048,12 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         ) {
           window.__afWidgets.dismissOpenWorkdayMenus(element);
         }
+        const hearDisplay = reactSelectDisplayValue(element);
+        if (!hearOk && looksLikeLinkedInSource(hearDisplay)) hearOk = true;
         if (hearOk) {
           filled.push({
             label,
-            value: reactSelectDisplayValue(element) || "LinkedIn",
+            value: hearDisplay || "LinkedIn",
             source: "default",
           });
           continue;
@@ -17074,24 +17103,30 @@ async function fillGeneratedAnswersInPage(answers) {
     const hearAboutField =
       (typeof detectCategory === "function" && detectCategory(comboboxFieldLabel(element)) === "hear_about") ||
       /\bfirst find out about this (job|role|position)\b/i.test(comboboxFieldLabel(element) || "");
-    if (hearAboutField && /linkedin/i.test(displayAtStart) && !/^https?:/i.test(displayAtStart)) {
+    const linkedInChip = (t) =>
+      (window.__afWidgets &&
+        typeof window.__afWidgets.looksLikeLinkedInSource === "function" &&
+        window.__afWidgets.looksLikeLinkedInSource(t)) ||
+      (/\blinked\s*in\b/i.test(String(t || "").replace(/linkedln/gi, "LinkedIn")) &&
+        !/^https?:\/\//i.test(String(t || "")));
+    if (hearAboutField && linkedInChip(displayAtStart)) {
       return true;
     }
     if (hearAboutField && element.getAttribute) {
       const attempts = Number(element.getAttribute("data-af-hear-about-attempts") || "0") || 0;
-      if (attempts >= 2 && element.getAttribute("data-af-hear-about-tried") === "1") {
-        return Boolean(displayAtStart && !isGenericSelectPlaceholder(displayAtStart));
+      if (attempts >= 1 && element.getAttribute("data-af-hear-about-tried") === "1") {
+        return Boolean(displayAtStart && !isGenericSelectPlaceholder(displayAtStart) && linkedInChip(displayAtStart));
       }
     }
     if (hearAboutField && element.setAttribute) element.setAttribute("data-af-hear-about-tried", "1");
-    // Cap at 2 LinkedIn type attempts when still empty (paloalto 20261201T202409Z).
+    // Cap at 1 — Enter often commits Workday "Linkedln" (paloalto 20261210T093139Z).
     if (window.__afWidgets && typeof window.__afWidgets.fillAsyncTypeahead === "function") {
       const asyncOk = await window.__afWidgets.fillAsyncTypeahead(element, desiredText, {
         force: hearAboutField,
       });
       if (asyncOk === true) return true;
       // false = failed attempt; null = not Search moniker → fall through to listbox pick.
-      if (hearAboutField && asyncOk === false) return false;
+      if (hearAboutField && asyncOk === false) return linkedInChip(reactSelectDisplayValue(element));
     }
     if (element.closest && element.closest(".select-shell") && fillGreenhouseViaReactFiber(element, desiredText)) {
       await dismissOpenGreenhouseComboboxes(element);
@@ -17415,7 +17450,13 @@ async function fillGeneratedAnswersInPage(answers) {
           /\bfirst find out about this (job|role|position)\b/i.test(hearLabel)
         ) {
           await dismissOpenGreenhouseComboboxes(element);
-          if (/linkedin/i.test(hearChip) && !/^https?:/i.test(hearChip)) {
+          const chipIsLinkedIn =
+            (window.__afWidgets &&
+              typeof window.__afWidgets.looksLikeLinkedInSource === "function" &&
+              window.__afWidgets.looksLikeLinkedInSource(hearChip)) ||
+            (/\blinked\s*in\b/i.test(String(hearChip || "").replace(/linkedln/gi, "LinkedIn")) &&
+              !/^https?:\/\//i.test(String(hearChip || "")));
+          if (chipIsLinkedIn) {
             console.info(`${tag} hear-about already has LinkedIn chip "${hearChip}" - stop`);
             return true;
           }

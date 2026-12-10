@@ -6,7 +6,7 @@
 (function () {
   "use strict";
 
-  if (window.__afWidgets && window.__afWidgets.__version === "10") return;
+  if (window.__afWidgets && window.__afWidgets.__version === "11") return;
 
   function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
@@ -105,8 +105,9 @@
     if (match) return match;
     // Sonoco 20261201T203403Z: no LinkedIn — use job-board / web source.
     if (/^linkedin$/i.test(want) || !want) {
+      match = options.find((o) => looksLikeLinkedInSource(o.text));
+      if (match) return match;
       const prefs = [
-        /linkedin/i,
         /website\s*\/\s*job board/i,
         /\bjob board\b/i,
         /\bcompany website\b/i,
@@ -159,7 +160,7 @@
     await sleep(300);
     const display = cleaned(element) || String(element.textContent || "").trim();
     const ok =
-      /linkedin/i.test(match.text) ||
+      looksLikeLinkedInSource(match.text) ||
       /website|job board|online/i.test(match.text) ||
       (display && !isGenericPlaceholderText(display));
     console.info(`[Auto Fill][listbox-hear] ${ok ? "COMMITTED" : "FAILED"} via "${match.text}" display="${display}"`);
@@ -259,6 +260,17 @@
     return /\(\s*\+\d{1,4}\s*\)/.test(String(text || "")) || /^\+\d{1,4}$/.test(String(text || "").trim());
   }
 
+  // Workday PANW misspells the source option as "Linkedln" (lowercase L, not I) —
+  // paloaltonetworks-wd5…20261210T093139Z. Treat that as LinkedIn for commit/pick checks.
+  function looksLikeLinkedInSource(text) {
+    const t = String(text || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!t || /^https?:\/\//i.test(t)) return false;
+    const norm = t.replace(/linkedln/gi, "LinkedIn");
+    return /\blinked\s*in\b/i.test(norm);
+  }
+
   /**
    * Collect visible prompt/listbox options. When anchor is set, prefer options tied to that
    * field so hear-about LinkedIn cannot click leftover Country Phone Code rows
@@ -329,7 +341,7 @@
     // LinkedIn source: ONLY LinkedIn-* rows (leidos 20261201T201449Z: first-row fallback
     // clicked "Poland (+48)" from an open phone-code menu).
     if (/^linkedin$/i.test(target) || hearAbout) {
-      const linkedInRows = options.filter((o) => usable(o.text) && /linkedin/i.test(o.text));
+      const linkedInRows = options.filter((o) => usable(o.text) && looksLikeLinkedInSource(o.text));
       if (linkedInRows.length) return linkedInRows[0];
       if (/^linkedin$/i.test(target)) return null;
     }
@@ -372,7 +384,7 @@
         .replace(/,?\s*press delete to clear value\.?/i, "")
         .trim()
     );
-    if (selected.some((t) => /linkedin/i.test(want) && /linkedin/i.test(t) && !/^https?:/i.test(t))) {
+    if (selected.some((t) => looksLikeLinkedInSource(wantRaw) && looksLikeLinkedInSource(t))) {
       return true;
     }
     if (selected.some((t) => t.toLowerCase() === want || t.toLowerCase().includes(want) || want.includes(t.toLowerCase()))) {
@@ -394,10 +406,15 @@
       return false;
     }
     const v = String(el.value || "").trim();
-    if (v && (v.toLowerCase() === want || (/linkedin/i.test(want) && /linkedin/i.test(v) && !/^https?:/i.test(v)))) {
+    if (v && (v.toLowerCase() === want || (looksLikeLinkedInSource(wantRaw) && looksLikeLinkedInSource(v)))) {
       return true;
     }
     return false;
+  }
+
+  function hearAboutAlreadyCommitted(el, desiredText) {
+    if (displayLooksCommitted(el, desiredText || "LinkedIn")) return true;
+    return workdaySelectedChips(el).some((t) => looksLikeLinkedInSource(t));
   }
 
   /** Close leftover Workday listboxes / prompts so the next field does not click their options. */
@@ -612,12 +629,14 @@
       return null;
     }
 
-    if (displayLooksCommitted(element, desiredText)) {
+    if (hearAboutAlreadyCommitted(element, desiredText)) {
       console.info(`[Auto Fill][async-typeahead] already committed for "${desiredText}"`);
       return true;
     }
 
-    const HEAR_ABOUT_MAX_ATTEMPTS = 2;
+    // One attempt is enough when Enter commits Workday's "Linkedln" chip; a second pass
+    // re-types LinkedIn and burns another ~6s (paloaltonetworks 20261210T093139Z).
+    const HEAR_ABOUT_MAX_ATTEMPTS = 1;
     let hearAttempt = 0;
     if (hearAbout && element.getAttribute) {
       hearAttempt = Number(element.getAttribute("data-af-hear-about-attempts") || "0") || 0;
@@ -625,7 +644,7 @@
         console.info(
           `[Auto Fill][async-typeahead] skip — already tried LinkedIn ${hearAttempt}/${HEAR_ABOUT_MAX_ATTEMPTS} times`
         );
-        return false;
+        return hearAboutAlreadyCommitted(element, desiredText);
       }
     }
 
@@ -647,7 +666,7 @@
       let match = pickOption(optsList, desiredText, { hearAbout });
       if (!match && hearAbout && /^linkedin$/i.test(want) && optsList.length) {
         match =
-          optsList.find((o) => /linkedin/i.test(o.text) && !looksLikePhoneCodeOption(o.text)) || null;
+          optsList.find((o) => looksLikeLinkedInSource(o.text) && !looksLikePhoneCodeOption(o.text)) || null;
       }
       return match;
     };
@@ -656,6 +675,11 @@
       console.info(
         `[Auto Fill][async-typeahead] start desired="${desiredText}" attempt=${attemptNo}/${HEAR_ABOUT_MAX_ATTEMPTS} hearAbout=true label="${label.slice(0, 80)}"`
       );
+
+      if (hearAboutAlreadyCommitted(element, desiredText)) {
+        console.info("[Auto Fill][async-typeahead] chip already present — skip retype");
+        return true;
+      }
 
       dismissOpenWorkdayMenus(element);
       await sleep(200);
@@ -680,16 +704,14 @@
 
       // 2) Wait until loading finishes (options may appear before we type)
       console.info("[Auto Fill][async-typeahead] wait until loading finishes");
-      let optsList = await waitPromptIdle(searchEl, { timeoutMs: 5000, wantOptions: false });
+      let optsList = await waitPromptIdle(searchEl, { timeoutMs: 2500, wantOptions: false });
       let match = pickFrom(optsList);
       if (match) {
         console.info(`[Auto Fill][async-typeahead] option already visible "${match.text}" — select`);
         simulateClick(match.el);
         await sleep(400);
         const ok =
-          displayLooksCommitted(searchEl, desiredText) ||
-          workdaySelectedChips(searchEl).some((t) => /linkedin/i.test(t)) ||
-          /linkedin/i.test(match.text);
+          hearAboutAlreadyCommitted(searchEl, desiredText) || looksLikeLinkedInSource(match.text);
         dismissOpenWorkdayMenus(searchEl);
         console.info(`[Auto Fill][async-typeahead] ${ok ? "COMMITTED" : "FAILED"} via "${match.text}"`);
         return ok;
@@ -711,12 +733,18 @@
         dispatchKey(searchEl, "Enter");
         await sleep(250);
 
-        // 5) Wait for search results
+        // 5) Wait for search results OR an Enter-committed chip (Linkedln closes the menu).
         console.info("[Auto Fill][async-typeahead] wait after Enter");
         const start = Date.now();
-        while (Date.now() - start < 6000 && !match) {
-          await sleep(150);
-          // Always scan options even if a busy flag flickers — do not skip picks.
+        while (Date.now() - start < 2500 && !match) {
+          await sleep(120);
+          if (hearAboutAlreadyCommitted(searchEl, desiredText)) {
+            console.info(
+              `[Auto Fill][async-typeahead] COMMITTED via Enter chip=${JSON.stringify(workdaySelectedChips(searchEl))} (attempt ${attemptNo})`
+            );
+            dismissOpenWorkdayMenus(searchEl);
+            return true;
+          }
           optsList = collectPromptOptions(searchEl);
           match = pickFrom(optsList);
           if (match) break;
@@ -724,13 +752,22 @@
         }
       }
 
+      // Enter may have committed without leaving option rows visible.
+      if (!match && hearAboutAlreadyCommitted(searchEl, desiredText)) {
+        console.info(
+          `[Auto Fill][async-typeahead] COMMITTED via chip after Enter chips=${JSON.stringify(workdaySelectedChips(searchEl))} (attempt ${attemptNo})`
+        );
+        dismissOpenWorkdayMenus(searchEl);
+        return true;
+      }
+
       // 6) Select
       if (!match) {
         console.info(
-          `[Auto Fill][async-typeahead] no options matched "${desiredText}" (attempt ${attemptNo}); saw ${optsList.length} rows`
+          `[Auto Fill][async-typeahead] no options matched "${desiredText}" (attempt ${attemptNo}); saw ${optsList.length} rows chips=${JSON.stringify(workdaySelectedChips(searchEl))}`
         );
         dismissOpenWorkdayMenus(searchEl);
-        return false;
+        return hearAboutAlreadyCommitted(searchEl, desiredText);
       }
 
       console.info(`[Auto Fill][async-typeahead] clicking option "${match.text}"`);
@@ -738,9 +775,7 @@
       await sleep(450);
       // Commit = selectedItem chip (same rule as phone dial), not Search .value.
       const ok =
-        displayLooksCommitted(searchEl, desiredText) ||
-        (hearAbout && workdaySelectedChips(searchEl).some((t) => /linkedin/i.test(t))) ||
-        (hearAbout && /linkedin/i.test(match.text));
+        hearAboutAlreadyCommitted(searchEl, desiredText) || looksLikeLinkedInSource(match.text);
       console.info(
         `[Auto Fill][async-typeahead] ${ok ? "COMMITTED" : "FAILED"} via "${match.text}" chips=${JSON.stringify(workdaySelectedChips(searchEl))} (attempt ${attemptNo})`
       );
@@ -820,10 +855,10 @@
       for (let n = hearAttempt + 1; n <= HEAR_ABOUT_MAX_ATTEMPTS; n++) {
         if (element.setAttribute) element.setAttribute("data-af-hear-about-attempts", String(n));
         if (await runHearAboutAttempt(n)) return true;
-        if (displayLooksCommitted(element, desiredText)) return true;
+        if (hearAboutAlreadyCommitted(element, desiredText)) return true;
       }
       dismissOpenWorkdayMenus(element);
-      return false;
+      return hearAboutAlreadyCommitted(element, desiredText);
     }
 
     return runGenericAttempt(1);
@@ -879,12 +914,14 @@
   }
 
   window.__afWidgets = {
-    __version: "10",
+    __version: "11",
     fillAsyncTypeahead,
     waitForWorkdayReady,
     collectPromptOptions,
     looksLikeWorkdayPrompt,
     looksLikeWorkdayListboxButton,
+    looksLikeLinkedInSource,
+    hearAboutAlreadyCommitted,
     dismissOpenWorkdayMenus,
   };
 })();
