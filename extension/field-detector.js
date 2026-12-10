@@ -2724,7 +2724,11 @@ function canonicalFieldKey(label) {
   }
   if (/^(state|province)$/.test(t)) return "state";
   if (/postal\s*code|zip\s*code|\bzip\b|\bpostcode\b|\bpost\s*code\b/.test(t)) return "postal_code";
-  if (/^country$/.test(t) || /what country do you currently reside|country.*(reside|live|based)/i.test(t)) {
+  if (
+    /^country$/.test(t) ||
+    /what country do you currently reside|country.*(reside|live|based)/i.test(t) ||
+    /what country will you (be )?working from|country .{0,40}working from/i.test(t)
+  ) {
     if (/\b(phone|code|dial|calling)\b/.test(t)) return null;
     return "country";
   }

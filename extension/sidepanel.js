@@ -543,6 +543,17 @@ async function reclaimPendingPanelFields() {
 const GPT_RUN_LOG_STORAGE_PREFIX = "gptRunLog:";
 const GPT_RUN_HTML_MAX = 900000;
 let activeGptRunLog = null; // { ownerTabId, expectKind, startedAt, lines: string[], snapshots: [] }
+// Serialize chatgpt.com tabs — parallel Auto Fill (3 jobs) each open a background GPT tab and
+// starve each other's SPA hydrate (20261210T0535*: ~40s no-composer with bodyLen~124–267).
+let gptRunChain = Promise.resolve();
+function enqueueGptRun(task) {
+  const run = gptRunChain.then(task, task);
+  gptRunChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
 
 function gptRunLogStorageKey(ownerTabId) {
   return `${GPT_RUN_LOG_STORAGE_PREFIX}${ownerTabId == null ? "none" : ownerTabId}`;
@@ -723,6 +734,10 @@ async function flushGptRunLogToDisk(log, { company, jobUrl } = {}) {
 
 // expectKind: "resume" | "answers" | "cover". Shared lifecycle for every gpt-auto caller.
 async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, expectKind = "resume") {
+  return enqueueGptRun(() => runChatGptPromptExclusive(prompt, deleteConversation, onProgress, expectKind));
+}
+
+async function runChatGptPromptExclusive(prompt, deleteConversation = true, onProgress, expectKind = "resume") {
   startGptRunLog(expectKind, prompt);
   const notify = (msg) => {
     try {
@@ -924,11 +939,12 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
     // document.complete is NOT "ChatGPT ready". The SPA can still be mounting; typing into a
     // half-loaded / blank page hangs on "typing prompt". Wait until composer is real + stable.
     {
-      const readyDeadline = Date.now() + 90000;
+      const readyDeadline = Date.now() + 120000;
       let lastProbe = null;
       let ready = false;
       let blankStreak = 0;
-      let wokeOnce = false;
+      let noComposerStreak = 0;
+      let wakeCount = 0;
       let lastReadyNotify = "";
       while (Date.now() < readyDeadline) {
         assertGptTabOpen("ready-wait");
@@ -944,18 +960,36 @@ async function runChatGptPrompt(prompt, deleteConversation = true, onProgress, e
           }
           if (lastProbe && lastProbe.blankPage) blankStreak += 1;
           else blankStreak = 0;
-          // Background chatgpt.com sometimes never hydrates — one short focus pulse, then
-          // leave GPT only if it is still the focused tab (do not force another window).
-          if (!wokeOnce && blankStreak >= 4) {
-            wokeOnce = true;
-            notify("ChatGPT still blank in background — brief wake, then leave GPT if focused...");
-            await activateGptBriefly();
-            await new Promise((resolve) => setTimeout(resolve, 1500));
-            await leaveChatGptIfFocused();
-            appendGptRunLog("FOCUS_LEAVE after blank-page wake");
-            assertGptTabOpen("ready-wake");
-            await snapshotGptTabHtml(tab.id, "blank-wake");
+          // Shell HTML can be large while body text stays tiny and composer missing
+          // (20261210T0535*: blank=false, bodyLen~124–267, reason=no-composer for ~30–40s).
+          // Old wake only fired on blankPage (bodyLen<60) — so we never focused and GPT
+          // sat half-loaded in the background.
+          const stuckNoComposer =
+            lastProbe &&
+            !lastProbe.composer &&
+            !lastProbe.looksLikeLogin &&
+            (lastProbe.reason === "no-composer" || (Number(lastProbe.bodyLen) || 0) < 800);
+          if (stuckNoComposer) noComposerStreak += 1;
+          else noComposerStreak = 0;
+          const shouldWake =
+            wakeCount < 3 &&
+            ((blankStreak >= 4 && wakeCount === 0) ||
+              noComposerStreak >= (wakeCount === 0 ? 6 : 10));
+          if (shouldWake) {
+            wakeCount += 1;
             blankStreak = 0;
+            noComposerStreak = 0;
+            notify(
+              wakeCount === 1
+                ? "ChatGPT composer not ready in background — brief wake, then leave GPT if focused..."
+                : `ChatGPT still not ready — wake #${wakeCount}...`
+            );
+            await activateGptBriefly();
+            await new Promise((resolve) => setTimeout(resolve, wakeCount === 1 ? 2000 : 2500));
+            await leaveChatGptIfFocused();
+            appendGptRunLog(`FOCUS_LEAVE after ready-wake #${wakeCount}`);
+            assertGptTabOpen("ready-wake");
+            await snapshotGptTabHtml(tab.id, wakeCount === 1 ? "blank-wake" : `ready-wake-${wakeCount}`);
           }
           const readyLine = JSON.stringify({
             composer: Boolean(lastProbe && lastProbe.composer),
@@ -5727,6 +5761,12 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     { re: /^country\b(?!.*\b(phone|code|dial)\b)/i, get: (p) => p.contact.country },
     { re: /country of residence|current country of residence/i, get: (p) => p.contact.country },
     { re: /what country are you currently based|country you(?:'re| are) currently based in/i, get: (p) => p.contact.country },
+    // Ashby `_systemfield_location` often worded as country-of-work, not "reside/based"
+    // (jobs-ashbyhq-com-20261210T053537Z: "What country will you be working from?" → 0 options).
+    {
+      re: /what country will you (be )?working from|country .{0,40}working from|working from\??$/i,
+      get: (p) => (p.contact && p.contact.country) || null,
+    },
     // "Where are you currently based?" (Ashby Pennylane et al.) is usually a COUNTRY list —
     // prefer country over free-text location/city. Confirmed jobs-ashbyhq-com-20260921T175058Z:
     // contact.location/city "Warsaw" burned ~3 min of Places pacing before "Poland" stuck.
@@ -6103,6 +6143,18 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         (typeof looksLikeLanguageProficiencyLabel === "function" && looksLikeLanguageProficiencyLabel(label))) &&
       typeof isUiLocaleAnswer === "function" &&
       isUiLocaleAnswer(a)
+    ) {
+      return false;
+    }
+    // Corrupted QA bank row for English proficiency stored a place name
+    // (apply-workable-com-20261210T053550Z: "English Level" ← "Warsaw, Poland").
+    if (
+      (cat === "english_proficiency" ||
+        cat === "polish_proficiency" ||
+        (typeof looksLikeLanguageProficiencyLabel === "function" && looksLikeLanguageProficiencyLabel(label))) &&
+      (/^[A-Z][a-z]+(?:\s*,\s*[A-Za-z].*)+$/.test(a) ||
+        /\b(poland|warsaw|romania|bucharest|germany|france|spain|ukraine)\b/i.test(a)) &&
+      !/\b(native|fluent|advanced|intermediate|basic|beginner|proficient|conversational|read|write|speak)\b/i.test(a)
     ) {
       return false;
     }
@@ -7585,15 +7637,19 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           element.closest(".cx-select-container").querySelector(".input-field__label").textContent) ||
         "";
       if (v && v !== ph && !isGenericSelectPlaceholder(v) && !/country\s*code/i.test(v)) {
-        // Ashby Location (`placeholder="Start typing..."`): typed "Warsaw" is the geocode
-        // FILTER, not a committed Places pick — treating `.value` as display made Auto Fill
-        // skip the option click (jobs.ashbyhq.com 20260813T092428Z). A selected place usually
-        // includes a comma ("Warsaw, Mazowieckie, Poland").
-        const locationFilter =
-          typeof isLocationTypeaheadInput === "function" &&
-          isLocationTypeaheadInput(element) &&
-          !/,/.test(v);
-        if (!locationFilter && (!hint || v.toLowerCase() !== String(hint).trim().toLowerCase())) {
+        // Ashby/Places typeahead: `.value` is filter text while the menu is open — including
+        // "Warsaw, Poland" (comma present). Treating that as display made SUCCESS fire without
+        // a real option commit (jobs-ashbyhq-com-20261210T053526Z: expanded stayed true, final
+        // value=""). Only trust `.value` after the list closes.
+        const locationTypeahead =
+          typeof isLocationTypeaheadInput === "function" && isLocationTypeaheadInput(element);
+        if (locationTypeahead && element.getAttribute && element.getAttribute("aria-expanded") === "true") {
+          return "";
+        }
+        if (locationTypeahead && !/,/.test(v)) {
+          return "";
+        }
+        if (!hint || v.toLowerCase() !== String(hint).trim().toLowerCase()) {
           return v;
         }
       }
@@ -7637,6 +7693,17 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       element.getAttribute("aria-expanded") === "true" &&
       element.closest &&
       element.closest('[class*="select-module_select"], [data-test-id*="country" i], [id*="q_country"]')
+    ) {
+      return false;
+    }
+    // Ashby/Places typeahead: open + typed filter is not a commit
+    // (jobs-ashbyhq-com-20261210T053526Z SUCCESS while expanded=true → empty value).
+    if (
+      element &&
+      element.getAttribute &&
+      element.getAttribute("aria-expanded") === "true" &&
+      typeof isLocationTypeaheadInput === "function" &&
+      isLocationTypeaheadInput(element)
     ) {
       return false;
     }
@@ -8319,16 +8386,55 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     const pickText = (match.textContent || "").replace(/\s+/g, " ").trim();
     log(`4 selecting "${pickText}"`);
     await commitComboboxOption(match, controlEl || element);
-    await sleep(350);
+    // Ashby autocomplete often keeps aria-expanded=true after a synthetic option click —
+    // Enter closes/commits (20261210T053526Z SUCCESS while still expanded → empty value).
+    if (element.getAttribute("aria-expanded") === "true") {
+      try {
+        element.focus();
+        for (const type of ["keydown", "keyup"]) {
+          element.dispatchEvent(
+            new KeyboardEvent(type, { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true })
+          );
+        }
+      } catch {
+        /* ignore */
+      }
+      await sleep(200);
+    }
+    if (element.getAttribute("aria-expanded") === "true") {
+      await trustedClick(match);
+      await sleep(250);
+    }
+    await sleep(200);
+    const stillOpen = element.getAttribute("aria-expanded") === "true";
     const display = reactSelectDisplayValue(element);
     const inputVal = String(element.value || "").trim();
     const cityLow = cityOnly.toLowerCase();
+    const pickLow = pickText.toLowerCase();
+    // Require the menu to have closed — filter text matching the query is NOT a commit.
     const ok =
-      comboboxValueCommitted(element, query) ||
-      (Boolean(display) && cityLow && display.toLowerCase().includes(cityLow)) ||
-      (Boolean(inputVal) && cityLow && inputVal.toLowerCase().includes(cityLow));
-    log(ok ? `5 SUCCESS display="${display}"` : `5 FAILED verify display="${display}"`);
+      !stillOpen &&
+      (comboboxValueCommitted(element, pickText) ||
+        comboboxValueCommitted(element, query) ||
+        (Boolean(display) &&
+          cityLow &&
+          display.toLowerCase().includes(cityLow) &&
+          display.toLowerCase() !== query.toLowerCase()) ||
+        (Boolean(inputVal) &&
+          !stillOpen &&
+          ((pickLow && inputVal.toLowerCase() === pickLow) ||
+            (cityLow && inputVal.toLowerCase().includes(cityLow) && /,/.test(inputVal)))));
+    log(
+      ok
+        ? `5 SUCCESS display="${display || inputVal}"`
+        : `5 FAILED verify display="${display}" input="${inputVal}" expanded=${stillOpen}`
+    );
     if (ok) await dismissOpenGreenhouseComboboxes(element);
+    else {
+      const esc = { key: "Escape", code: "Escape", bubbles: true, cancelable: true };
+      element.dispatchEvent(new KeyboardEvent("keydown", esc));
+      element.dispatchEvent(new KeyboardEvent("keyup", esc));
+    }
     return Boolean(ok);
   }
 
@@ -11437,6 +11543,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     if (!m) return null;
     const asked = m[1].replace(/\?+$/, "").trim().toLowerCase();
     if (!asked || asked.length > 48) return null;
+    // "Are you based in Europe?" — do not answer No just because profile.country is Poland.
+    // Defer to inferLocatedInEuropeYesNo (apply-workable-com-20261210T053550Z filled No).
+    if (/^(the\s+)?(eu|e\.?u\.?|europe|european union)\b/i.test(asked)) return null;
     const c = (profile && profile.contact) || {};
     const facts = [c.country, c.city, c.location].map((s) => String(s || "").toLowerCase()).filter(Boolean);
     if (!facts.length) return null;
@@ -12091,6 +12200,21 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     let structured = matchStructuredField(ownLabel, element);
     if (structured.value == null && label !== ownLabel) structured = matchStructuredField(label, element);
     let structuredValue = structured.value;
+    // Ashby `_systemfield_location` with atypical wording still needs a profile place/country
+    // (jobs-ashbyhq-com-20261210T053537Z: "working from" never matched STRUCTURED_PATTERNS).
+    if (
+      !structuredValue &&
+      typeof isAshbyLocationField === "function" &&
+      isAshbyLocationField(element) &&
+      profile &&
+      profile.contact
+    ) {
+      const lab = `${ownLabel} ${label}`;
+      structuredValue = /country/i.test(lab)
+        ? profile.contact.country || profileLocationQuery() || profile.contact.location || profile.contact.city
+        : profileLocationQuery() || profile.contact.location || profile.contact.city || profile.contact.country;
+      if (structuredValue) structured = { isStructuredCategory: true, value: structuredValue };
+    }
     // SmartRecruiters / Greenhouse location autocomplete — prefer a full place query
     // ("Warsaw, Poland") over bare city so Places-style menus can match a real option.
     // Do NOT key off every Greenhouse `.select-shell` — confirmed live Oportun: bare required
@@ -14425,15 +14549,19 @@ async function fillGeneratedAnswersInPage(answers) {
           element.closest(".cx-select-container").querySelector(".input-field__label").textContent) ||
         "";
       if (v && v !== ph && !isGenericSelectPlaceholder(v) && !/country\s*code/i.test(v)) {
-        // Ashby Location (`placeholder="Start typing..."`): typed "Warsaw" is the geocode
-        // FILTER, not a committed Places pick — treating `.value` as display made Auto Fill
-        // skip the option click (jobs.ashbyhq.com 20260813T092428Z). A selected place usually
-        // includes a comma ("Warsaw, Mazowieckie, Poland").
-        const locationFilter =
-          typeof isLocationTypeaheadInput === "function" &&
-          isLocationTypeaheadInput(element) &&
-          !/,/.test(v);
-        if (!locationFilter && (!hint || v.toLowerCase() !== String(hint).trim().toLowerCase())) {
+        // Ashby/Places typeahead: `.value` is filter text while the menu is open — including
+        // "Warsaw, Poland" (comma present). Treating that as display made SUCCESS fire without
+        // a real option commit (jobs-ashbyhq-com-20261210T053526Z: expanded stayed true, final
+        // value=""). Only trust `.value` after the list closes.
+        const locationTypeahead =
+          typeof isLocationTypeaheadInput === "function" && isLocationTypeaheadInput(element);
+        if (locationTypeahead && element.getAttribute && element.getAttribute("aria-expanded") === "true") {
+          return "";
+        }
+        if (locationTypeahead && !/,/.test(v)) {
+          return "";
+        }
+        if (!hint || v.toLowerCase() !== String(hint).trim().toLowerCase()) {
           return v;
         }
       }
@@ -14627,6 +14755,17 @@ async function fillGeneratedAnswersInPage(answers) {
       element.getAttribute("aria-expanded") === "true" &&
       element.closest &&
       element.closest('[class*="select-module_select"], [data-test-id*="country" i], [id*="q_country"]')
+    ) {
+      return false;
+    }
+    // Ashby/Places typeahead: open + typed filter is not a commit
+    // (jobs-ashbyhq-com-20261210T053526Z SUCCESS while expanded=true → empty value).
+    if (
+      element &&
+      element.getAttribute &&
+      element.getAttribute("aria-expanded") === "true" &&
+      typeof isLocationTypeaheadInput === "function" &&
+      isLocationTypeaheadInput(element)
     ) {
       return false;
     }
@@ -15096,16 +15235,55 @@ async function fillGeneratedAnswersInPage(answers) {
     const pickText = (match.textContent || "").replace(/\s+/g, " ").trim();
     log(`4 selecting "${pickText}"`);
     await commitComboboxOption(match, controlEl || element);
-    await sleep(350);
+    // Ashby autocomplete often keeps aria-expanded=true after a synthetic option click —
+    // Enter closes/commits (20261210T053526Z SUCCESS while still expanded → empty value).
+    if (element.getAttribute("aria-expanded") === "true") {
+      try {
+        element.focus();
+        for (const type of ["keydown", "keyup"]) {
+          element.dispatchEvent(
+            new KeyboardEvent(type, { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true })
+          );
+        }
+      } catch {
+        /* ignore */
+      }
+      await sleep(200);
+    }
+    if (element.getAttribute("aria-expanded") === "true") {
+      await trustedClick(match);
+      await sleep(250);
+    }
+    await sleep(200);
+    const stillOpen = element.getAttribute("aria-expanded") === "true";
     const display = reactSelectDisplayValue(element);
     const inputVal = String(element.value || "").trim();
     const cityLow = cityOnly.toLowerCase();
+    const pickLow = pickText.toLowerCase();
+    // Require the menu to have closed — filter text matching the query is NOT a commit.
     const ok =
-      comboboxValueCommitted(element, query) ||
-      (Boolean(display) && cityLow && display.toLowerCase().includes(cityLow)) ||
-      (Boolean(inputVal) && cityLow && inputVal.toLowerCase().includes(cityLow));
-    log(ok ? `5 SUCCESS display="${display}"` : `5 FAILED verify display="${display}"`);
+      !stillOpen &&
+      (comboboxValueCommitted(element, pickText) ||
+        comboboxValueCommitted(element, query) ||
+        (Boolean(display) &&
+          cityLow &&
+          display.toLowerCase().includes(cityLow) &&
+          display.toLowerCase() !== query.toLowerCase()) ||
+        (Boolean(inputVal) &&
+          !stillOpen &&
+          ((pickLow && inputVal.toLowerCase() === pickLow) ||
+            (cityLow && inputVal.toLowerCase().includes(cityLow) && /,/.test(inputVal)))));
+    log(
+      ok
+        ? `5 SUCCESS display="${display || inputVal}"`
+        : `5 FAILED verify display="${display}" input="${inputVal}" expanded=${stillOpen}`
+    );
     if (ok) await dismissOpenGreenhouseComboboxes(element);
+    else {
+      const esc = { key: "Escape", code: "Escape", bubbles: true, cancelable: true };
+      element.dispatchEvent(new KeyboardEvent("keydown", esc));
+      element.dispatchEvent(new KeyboardEvent("keyup", esc));
+    }
     return Boolean(ok);
   }
 
@@ -16930,6 +17108,12 @@ function captureSampleInPage(profile, qaBank) {
     { re: /^country\b(?!.*\b(phone|code|dial)\b)/i, get: (p) => p.contact.country },
     { re: /country of residence|current country of residence/i, get: (p) => p.contact.country },
     { re: /what country are you currently based|country you(?:'re| are) currently based in/i, get: (p) => p.contact.country },
+    // Ashby `_systemfield_location` often worded as country-of-work, not "reside/based"
+    // (jobs-ashbyhq-com-20261210T053537Z: "What country will you be working from?" → 0 options).
+    {
+      re: /what country will you (be )?working from|country .{0,40}working from|working from\??$/i,
+      get: (p) => (p.contact && p.contact.country) || null,
+    },
     // "Where are you currently based?" (Ashby Pennylane et al.) is usually a COUNTRY list —
     // prefer country over free-text location/city. Confirmed jobs-ashbyhq-com-20260921T175058Z:
     // contact.location/city "Warsaw" burned ~3 min of Places pacing before "Poland" stuck.
@@ -17147,6 +17331,18 @@ function captureSampleInPage(profile, qaBank) {
         (typeof looksLikeLanguageProficiencyLabel === "function" && looksLikeLanguageProficiencyLabel(label))) &&
       typeof isUiLocaleAnswer === "function" &&
       isUiLocaleAnswer(a)
+    ) {
+      return false;
+    }
+    // Corrupted QA bank row for English proficiency stored a place name
+    // (apply-workable-com-20261210T053550Z: "English Level" ← "Warsaw, Poland").
+    if (
+      (cat === "english_proficiency" ||
+        cat === "polish_proficiency" ||
+        (typeof looksLikeLanguageProficiencyLabel === "function" && looksLikeLanguageProficiencyLabel(label))) &&
+      (/^[A-Z][a-z]+(?:\s*,\s*[A-Za-z].*)+$/.test(a) ||
+        /\b(poland|warsaw|romania|bucharest|germany|france|spain|ukraine)\b/i.test(a)) &&
+      !/\b(native|fluent|advanced|intermediate|basic|beginner|proficient|conversational|read|write|speak)\b/i.test(a)
     ) {
       return false;
     }
