@@ -2727,7 +2727,7 @@ function canonicalFieldKey(label) {
   if (
     /^country$/.test(t) ||
     /what country do you currently reside|country.*(reside|live|based)/i.test(t) ||
-    /what country will you (be )?working from|country .{0,40}working from/i.test(t)
+    /\bcountry\b.{0,60}\b(work|working|job|role|employ)/i.test(t)
   ) {
     if (/\b(phone|code|dial|calling)\b/.test(t)) return null;
     return "country";

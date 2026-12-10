@@ -3747,17 +3747,9 @@ function sendChatGptPromptInPage(prompt) {
       .trim();
   }
 
-  function promptLooksCompleteInComposer(el, text) {
-    // Shared for resume + Auto Fill answers + cover: verify paste length + markers that
-    // actually appear in THIS prompt before Send (truncated paste → empty bullets / weak answers).
-    const got = composerPlainText(el);
-    const want = String(text || "");
-    const wantNorm = want.replace(/\s+/g, " ").trim();
-    const minFloor = Math.min(400, Math.floor(wantNorm.length * 0.45));
-    if (!got || got.length < minFloor) return false;
-    // Soft length check (composer may normalize whitespace / drop some newlines).
-    if (wantNorm.length > 600 && got.length < wantNorm.length * 0.82) return false;
-    const markers = [
+  function pickPromptVerifyMarkers(want) {
+    // Prefer structural phrases that appear in THIS prompt (no person/company hardcoding).
+    const structural = [
       "Respond with ONLY",
       "CANDIDATE PROFILE",
       "JOB DESCRIPTION",
@@ -3765,13 +3757,35 @@ function sendChatGptPromptInPage(prompt) {
       "APPLICATION QUESTIONS",
       "SAVED Q&A BANK",
       "cover letter",
-    ];
-    for (const m of markers) {
-      if (want.includes(m) && !got.includes(m) && !got.toLowerCase().includes(m.toLowerCase())) return false;
+    ].filter((m) => want.includes(m));
+    if (structural.length) return structural.slice(0, 5);
+    // Generic: sample distinctive windows from the prompt body itself.
+    const markers = [];
+    const len = want.length;
+    for (const frac of [0.12, 0.45, 0.78]) {
+      const i = Math.min(len - 24, Math.max(0, Math.floor(len * frac)));
+      const slice = want.slice(i, i + 36).replace(/\s+/g, " ").trim();
+      if (slice.length >= 18) markers.push(slice);
     }
-    if (/Linkfire/i.test(want) && !/Linkfire/i.test(got)) return false;
-    if (/Snowflake/i.test(want) && !/Snowflake/i.test(got)) return false;
-    if (/Antoni Kowalski/i.test(want) && !/Antoni Kowalski/i.test(got)) return false;
+    return markers;
+  }
+
+  function promptLooksCompleteInComposer(el, text) {
+    // Shared for resume + Auto Fill answers + cover. Length + markers taken from THIS prompt
+    // (Bee-style content check) — never hardcode candidate/company names.
+    const got = composerPlainText(el);
+    const want = String(text || "");
+    const wantNorm = want.replace(/\s+/g, " ").trim();
+    const gotNorm = got.replace(/\s+/g, " ").trim();
+    if (!gotNorm) return false;
+    // Composer longer than the prompt → stacked pastes (user report: prompt copied several times).
+    if (wantNorm.length > 200 && gotNorm.length > wantNorm.length * 1.35) return false;
+    const minFloor = Math.min(400, Math.floor(wantNorm.length * 0.45));
+    if (gotNorm.length < minFloor) return false;
+    if (wantNorm.length > 600 && gotNorm.length < wantNorm.length * 0.82) return false;
+    for (const m of pickPromptVerifyMarkers(want)) {
+      if (!got.includes(m) && !gotNorm.toLowerCase().includes(m.toLowerCase())) return false;
+    }
     return true;
   }
 
@@ -3793,31 +3807,16 @@ function sendChatGptPromptInPage(prompt) {
     if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
       nativeSet(el, "");
     } else {
-      el.textContent = "";
+      // ProseMirror often ignores delete — wipe DOM and notify React.
+      while (el.firstChild) el.removeChild(el.firstChild);
+      const p = document.createElement("p");
+      p.appendChild(document.createElement("br"));
+      el.appendChild(p);
       el.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, inputType: "deleteContentBackward" }));
     }
   }
 
-  function pasteLikeHuman(el, text) {
-    // Closest to the user's manual Ctrl+V path (confirmed better quality than insertText dump).
-    el.focus();
-    try {
-      const dt = new DataTransfer();
-      dt.setData("text/plain", text);
-      const pasteEv = new ClipboardEvent("paste", {
-        bubbles: true,
-        cancelable: true,
-        clipboardData: dt,
-      });
-      const cancelled = !el.dispatchEvent(pasteEv);
-      if (!cancelled && composerPlainText(el).length > 200) return true;
-    } catch {
-      /* fall through */
-    }
-    return false;
-  }
-
-  function insertTextChunked(el, text) {
+  function composerSelectAll(el) {
     el.focus();
     try {
       const sel = window.getSelection();
@@ -3827,26 +3826,61 @@ function sendChatGptPromptInPage(prompt) {
         range.selectNodeContents(el);
         sel.addRange(range);
       }
+      document.execCommand("selectAll", false, null);
+      return true;
     } catch {
-      /* ignore */
+      return false;
     }
-    // One giant insertText is what failed vs manual paste — chunk it.
+  }
+
+  function insertTextReplace(el, text) {
+    // Bee approach: selectAll + one insertText (replace, never append).
+    if (!composerSelectAll(el)) return false;
+    try {
+      return Boolean(document.execCommand("insertText", false, text));
+    } catch {
+      return false;
+    }
+  }
+
+  function pasteLikeHuman(el, text) {
+    // ClipboardEvent paste after a verified clear — single shot, not stacked on leftovers.
+    el.focus();
+    try {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", text);
+      const pasteEv = new ClipboardEvent("paste", {
+        bubbles: true,
+        cancelable: true,
+        clipboardData: dt,
+      });
+      el.dispatchEvent(pasteEv);
+      return promptLooksCompleteInComposer(el, text);
+    } catch {
+      return false;
+    }
+  }
+
+  function insertTextChunkedReplace(el, text) {
+    // Only used after clearComposer. Each chunk uses selectAll on the first chunk only;
+    // later chunks append into the empty-then-filled composer intentionally.
+    el.focus();
+    composerSelectAll(el);
     const chunkSize = 4000;
     for (let i = 0; i < text.length; i += chunkSize) {
       const chunk = text.slice(i, i + chunkSize);
       let ok = false;
       try {
+        if (i === 0) composerSelectAll(el);
         ok = document.execCommand("insertText", false, chunk);
       } catch {
         ok = false;
       }
       if (!ok) {
-        // Append as text nodes if execCommand refuses mid-way.
-        if (el.tagName === "TEXTAREA" || el.tagName === "INPUT") {
-          nativeSet(el, (el.value || "") + chunk);
-        } else {
-          el.appendChild(document.createTextNode(chunk));
+        if (i === 0) {
+          while (el.firstChild) el.removeChild(el.firstChild);
         }
+        el.appendChild(document.createTextNode(chunk));
         el.dispatchEvent(
           new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertText", data: chunk })
         );
@@ -3861,15 +3895,24 @@ function sendChatGptPromptInPage(prompt) {
       el.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertText", data: text }));
       return;
     }
+    // Already complete — do not paste again (retries were duplicating the prompt).
+    if (promptLooksCompleteInComposer(el, text)) return;
+
     clearComposer(el);
-    if (pasteLikeHuman(el, text) && promptLooksCompleteInComposer(el, text)) return;
+    // Bee path first: one selectAll + insertText for the whole prompt.
+    if (insertTextReplace(el, text) && promptLooksCompleteInComposer(el, text)) return;
+
     clearComposer(el);
-    insertTextChunked(el, text);
+    if (pasteLikeHuman(el, text)) return;
+
+    clearComposer(el);
+    insertTextChunkedReplace(el, text);
     el.dispatchEvent(new InputEvent("input", { bubbles: true, cancelable: true, inputType: "insertFromPaste", data: text }));
     if (promptLooksCompleteInComposer(el, text)) return;
-    // Last resort: paragraph rebuild (can still truncate on some UIs — caller verifies).
+
+    // Last resort: paragraph rebuild (Bee also falls back to HTML paragraphs).
     clearComposer(el);
-    for (const line of text.split("\n")) {
+    for (const line of String(text || "").split("\n")) {
       const p = document.createElement("p");
       p.textContent = line || "​";
       el.appendChild(p);
@@ -4034,21 +4077,31 @@ function sendChatGptPromptInPage(prompt) {
     composer = findComposer() || composer;
     let pasteOk = false;
     let composerLen = 0;
-    for (let attempt = 0; attempt < 4; attempt++) {
+    const promptLen = String(prompt || "").length;
+    for (let attempt = 0; attempt < 3; attempt++) {
       composer = findComposer() || composer;
+      composerLen = composerPlainText(composer).length;
+      // Bloated composer = prior attempt stacked the prompt — wipe before trying again.
+      if (promptLen > 200 && composerLen > promptLen * 1.2) {
+        clearComposer(composer);
+        await sleep(120);
+      }
       setComposerText(composer, prompt);
-      await sleep(500 + attempt * 250);
+      await sleep(400 + attempt * 200);
       composer = findComposer() || composer;
       composerLen = composerPlainText(composer).length;
       pasteOk = promptLooksCompleteInComposer(composer, prompt);
       if (pasteOk) break;
+      // Incomplete or duplicated — clear so the next attempt does not append.
+      clearComposer(composer);
+      await sleep(100);
     }
     if (!pasteOk) {
       return {
         ok: false,
-        error: `Prompt paste incomplete in ChatGPT composer (composerChars=${composerLen}, promptChars=${String(prompt || "").length}). Refusing to Send a truncated prompt — retry.`,
+        error: `Prompt paste incomplete in ChatGPT composer (composerChars=${composerLen}, promptChars=${promptLen}). Refusing to Send a truncated/duplicated prompt — retry.`,
         href: location.href,
-        promptChars: String(prompt || "").length,
+        promptChars: promptLen,
         composerChars: composerLen,
       };
     }
@@ -5761,10 +5814,10 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     { re: /^country\b(?!.*\b(phone|code|dial)\b)/i, get: (p) => p.contact.country },
     { re: /country of residence|current country of residence/i, get: (p) => p.contact.country },
     { re: /what country are you currently based|country you(?:'re| are) currently based in/i, get: (p) => p.contact.country },
-    // Ashby `_systemfield_location` often worded as country-of-work, not "reside/based"
-    // (jobs-ashbyhq-com-20261210T053537Z: "What country will you be working from?" → 0 options).
+    // Country-of-work wording (Ashby et al.) — any "country … work/job/role" ask maps to
+    // contact.country, not a city Places query (jobs-ashbyhq-com-20261210T053537Z).
     {
-      re: /what country will you (be )?working from|country .{0,40}working from|working from\??$/i,
+      re: /\bcountry\b.{0,60}\b(work|working|job|role|employ)/i,
       get: (p) => (p.contact && p.contact.country) || null,
     },
     // "Where are you currently based?" (Ashby Pennylane et al.) is usually a COUNTRY list —
@@ -6146,15 +6199,16 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     ) {
       return false;
     }
-    // Corrupted QA bank row for English proficiency stored a place name
+    // Place-shaped QA answers are not language levels
     // (apply-workable-com-20261210T053550Z: "English Level" ← "Warsaw, Poland").
     if (
       (cat === "english_proficiency" ||
         cat === "polish_proficiency" ||
         (typeof looksLikeLanguageProficiencyLabel === "function" && looksLikeLanguageProficiencyLabel(label))) &&
-      (/^[A-Z][a-z]+(?:\s*,\s*[A-Za-z].*)+$/.test(a) ||
-        /\b(poland|warsaw|romania|bucharest|germany|france|spain|ukraine)\b/i.test(a)) &&
-      !/\b(native|fluent|advanced|intermediate|basic|beginner|proficient|conversational|read|write|speak)\b/i.test(a)
+      /,\s*[A-Za-z]/.test(a) &&
+      !/\b(native|fluent|advanced|intermediate|basic|beginner|proficient|conversational|read|write|speak|level)\b/i.test(
+        a
+      )
     ) {
       return false;
     }
@@ -17108,10 +17162,10 @@ function captureSampleInPage(profile, qaBank) {
     { re: /^country\b(?!.*\b(phone|code|dial)\b)/i, get: (p) => p.contact.country },
     { re: /country of residence|current country of residence/i, get: (p) => p.contact.country },
     { re: /what country are you currently based|country you(?:'re| are) currently based in/i, get: (p) => p.contact.country },
-    // Ashby `_systemfield_location` often worded as country-of-work, not "reside/based"
-    // (jobs-ashbyhq-com-20261210T053537Z: "What country will you be working from?" → 0 options).
+    // Country-of-work wording (Ashby et al.) — any "country … work/job/role" ask maps to
+    // contact.country, not a city Places query (jobs-ashbyhq-com-20261210T053537Z).
     {
-      re: /what country will you (be )?working from|country .{0,40}working from|working from\??$/i,
+      re: /\bcountry\b.{0,60}\b(work|working|job|role|employ)/i,
       get: (p) => (p.contact && p.contact.country) || null,
     },
     // "Where are you currently based?" (Ashby Pennylane et al.) is usually a COUNTRY list —
@@ -17334,15 +17388,16 @@ function captureSampleInPage(profile, qaBank) {
     ) {
       return false;
     }
-    // Corrupted QA bank row for English proficiency stored a place name
+    // Place-shaped QA answers are not language levels
     // (apply-workable-com-20261210T053550Z: "English Level" ← "Warsaw, Poland").
     if (
       (cat === "english_proficiency" ||
         cat === "polish_proficiency" ||
         (typeof looksLikeLanguageProficiencyLabel === "function" && looksLikeLanguageProficiencyLabel(label))) &&
-      (/^[A-Z][a-z]+(?:\s*,\s*[A-Za-z].*)+$/.test(a) ||
-        /\b(poland|warsaw|romania|bucharest|germany|france|spain|ukraine)\b/i.test(a)) &&
-      !/\b(native|fluent|advanced|intermediate|basic|beginner|proficient|conversational|read|write|speak)\b/i.test(a)
+      /,\s*[A-Za-z]/.test(a) &&
+      !/\b(native|fluent|advanced|intermediate|basic|beginner|proficient|conversational|read|write|speak|level)\b/i.test(
+        a
+      )
     ) {
       return false;
     }
