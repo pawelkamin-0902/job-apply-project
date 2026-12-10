@@ -4837,6 +4837,7 @@ function bambooCountryFillInPage(countryName, tabId) {
     el.dispatchEvent(new MouseEvent("click", opts));
   }
 
+  // Synthetic only — never chrome.debugger on the job tab (banner flash).
   function trustedClick(el) {
     return new Promise((resolve) => {
       if (!el || typeof el.getBoundingClientRect !== "function") {
@@ -4848,21 +4849,9 @@ function bambooCountryFillInPage(countryName, tabId) {
         resolve(false);
         return;
       }
-      const payload = {
-        type: "TRUSTED_CLICK",
-        x: r.left + r.width / 2,
-        y: r.top + r.height / 2,
-      };
-      if (tabId != null) payload.tabId = tabId;
       try {
-        if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.sendMessage) {
-          resolve(false);
-          return;
-        }
-        chrome.runtime.sendMessage(payload, (resp) => {
-          if (chrome.runtime.lastError) resolve(false);
-          else resolve(Boolean(resp && resp.ok));
-        });
+        simulateClick(el);
+        resolve(true);
       } catch {
         resolve(false);
       }
@@ -6945,8 +6934,10 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     el.dispatchEvent(new MouseEvent("click", opts));
   }
 
-  // Brief CDP trusted click on the job-application tab — only when Fabric/Bamboo (and similar)
-  // ignore synthetic events. Uses background TRUSTED_CLICK (attach → click → detach).
+  // Synthetic-only click for Auto Fill. Never attach chrome.debugger here — the yellow
+  // "Chrome is being controlled by automated test software" banner flashes on every
+  // TRUSTED_CLICK attach/detach (Ashby location 20261210T060542Z). GPT Send still uses
+  // trustedClickTab on the ChatGPT tab only.
   function trustedClick(el) {
     return new Promise((resolve) => {
       if (!el || typeof el.getBoundingClientRect !== "function") {
@@ -6958,19 +6949,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         resolve(false);
         return;
       }
-      const x = r.left + r.width / 2;
-      const y = r.top + r.height / 2;
       try {
-        if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.sendMessage) {
-          resolve(false);
-          return;
-        }
-        const payload = { type: "TRUSTED_CLICK", x, y };
-        if (autofillTabId != null) payload.tabId = autofillTabId;
-        chrome.runtime.sendMessage(payload, (resp) => {
-          if (chrome.runtime.lastError) resolve(false);
-          else resolve(Boolean(resp && resp.ok));
-        });
+        simulateClick(el);
+        resolve(true);
       } catch {
         resolve(false);
       }
@@ -7704,6 +7685,29 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     return "";
   }
 
+  // Places picks expand the profile city ("Warsaw, Poland" → "Warsaw, Masovian Voivodeship,
+  // Poland"). Neither string includes the other, so a naive includes() treated a good pick as
+  // uncommitted and clearReactSelectSelection wiped it before refill (20261210T060542Z).
+  function locationPlacesDisplayMatches(display, desiredText) {
+    const cur = String(display || "").toLowerCase().trim();
+    const want = String(desiredText || "").toLowerCase().trim();
+    if (!cur || !want) return false;
+    if (cur === want || cur.includes(want) || want.includes(cur)) return true;
+    if (cur.startsWith(want + ",") || cur.startsWith(want + " ")) return true;
+    if (want.startsWith(cur + ",") || want.startsWith(cur + " ")) return true;
+    const cityWant = want.split(",")[0].trim();
+    const cityCur = cur.split(",")[0].trim();
+    if (
+      cityWant &&
+      cityCur &&
+      cityWant === cityCur &&
+      (/,/.test(cur) || cur.length >= cityWant.length)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   function comboboxValueCommitted(element, desiredText) {
     if (isSuccessFactorsPicklist(element) && successFactorsPicklistAlreadySet(element, desiredText)) {
       return true;
@@ -7745,6 +7749,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     const target = (desiredText || "").toLowerCase().trim();
     const cur = display.toLowerCase();
     if (cur === target || cur.startsWith(target + ",") || cur.startsWith(target + " ")) return true;
+    if (
+      typeof isLocationTypeaheadInput === "function" &&
+      isLocationTypeaheadInput(element) &&
+      locationPlacesDisplayMatches(display, desiredText)
+    ) {
+      return true;
+    }
     const isDialPicker =
       (element.closest && element.closest(".phone-input__country")) ||
       (typeof isPhoneDialCodePicker === "function" && isPhoneDialCodePicker(element));
@@ -8213,12 +8224,14 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
   // nativeSet blurs after typing which cancels Places (confirmed live: open/close with no
   // visible "Warsaw" typing and empty waits).
   async function fillGreenhouseLocationPlaces(element, desiredText, controlEl) {
-    let query = String(desiredText || "").trim();
+    const desiredRaw = String(desiredText || "").trim();
+    let query = desiredRaw;
     // Greenhouse Places: "Warsaw, Poland" returns 0 predictions for ~35s; bare city maps to
     // "Warsaw, Mazowieckie, Poland" immediately (lokainc 20260813T112331Z).
     if (
       (element.id && /^(candidate-location|_systemfield_location)$/i.test(element.id)) ||
-      /location\s*\(\s*city\s*\)/i.test((element.getAttribute && element.getAttribute("aria-label")) || "")
+      /location\s*\(\s*city\s*\)/i.test((element.getAttribute && element.getAttribute("aria-label")) || "") ||
+      (typeof isAshbyLocationField === "function" && isAshbyLocationField(element))
     ) {
       const city = query.split(",")[0].trim();
       if (city) query = city;
@@ -8237,7 +8250,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       log("abort - empty query");
       return false;
     }
-    if (comboboxValueCommitted(element, query)) {
+    // Match profile "Warsaw, Poland" OR city "Warsaw" against Places "Warsaw, Masovian…".
+    if (
+      comboboxValueCommitted(element, desiredRaw) ||
+      comboboxValueCommitted(element, query) ||
+      locationPlacesDisplayMatches(reactSelectDisplayValue(element), desiredRaw) ||
+      locationPlacesDisplayMatches(reactSelectDisplayValue(element), query)
+    ) {
       log("already committed");
       return true;
     }
@@ -8332,8 +8351,8 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     simulateClick(toggle);
     await sleep(220);
     if (element.getAttribute("aria-expanded") !== "true") {
-      log("1b not expanded - trustedClick");
-      await trustedClick(toggle);
+      log("1b not expanded - click again");
+      simulateClick(toggle);
       await sleep(280);
     }
     log("1c after open");
@@ -8418,26 +8437,67 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     const pickText = (match.textContent || "").replace(/\s+/g, " ").trim();
     log(`4 selecting "${pickText}"`);
     await commitComboboxOption(match, controlEl || element);
-    // Ashby autocomplete often keeps aria-expanded=true after a synthetic option click —
-    // Enter closes/commits (20261210T053526Z SUCCESS while still expanded → empty value).
+    await sleep(200);
+    const readDisp = () =>
+      String(reactSelectDisplayValue(element) || element.value || "")
+        .replace(/\s+/g, " ")
+        .trim();
+    const looksLikePlacePick = (text) => {
+      const t = String(text || "").trim();
+      if (!t) return false;
+      return (
+        locationPlacesDisplayMatches(t, pickText) ||
+        locationPlacesDisplayMatches(t, query) ||
+        (cityOnly && t.toLowerCase().includes(cityOnly) && /,/.test(t))
+      );
+    };
+    // Ashby: Enter while still on filter text commits; Enter/re-click after a real place
+    // value can reopen the dropdown and clear it (20261210T060542Z). Prefer blur when
+    // the Places label is already present.
+    let afterPick = readDisp();
     if (element.getAttribute("aria-expanded") === "true") {
-      try {
-        element.focus();
-        for (const type of ["keydown", "keyup"]) {
-          element.dispatchEvent(
-            new KeyboardEvent(type, { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true })
-          );
+      if (looksLikePlacePick(afterPick)) {
+        try {
+          element.blur();
+        } catch {
+          /* ignore */
         }
+        await sleep(180);
+      } else {
+        try {
+          element.focus();
+          for (const type of ["keydown", "keyup"]) {
+            element.dispatchEvent(
+              new KeyboardEvent(type, {
+                key: "Enter",
+                code: "Enter",
+                keyCode: 13,
+                bubbles: true,
+                cancelable: true,
+              })
+            );
+          }
+        } catch {
+          /* ignore */
+        }
+        await sleep(200);
+      }
+    }
+    afterPick = readDisp();
+    if (element.getAttribute("aria-expanded") === "true" && !looksLikePlacePick(afterPick)) {
+      simulateClick(match);
+      await sleep(250);
+    }
+    afterPick = readDisp();
+    if (element.getAttribute("aria-expanded") === "true" && looksLikePlacePick(afterPick)) {
+      try {
+        element.blur();
       } catch {
         /* ignore */
       }
-      await sleep(200);
+      await sleep(120);
     }
-    if (element.getAttribute("aria-expanded") === "true") {
-      await trustedClick(match);
-      await sleep(250);
-    }
-    await sleep(200);
+    await sleep(120);
     const stillOpen = element.getAttribute("aria-expanded") === "true";
     const display = reactSelectDisplayValue(element);
     const inputVal = String(element.value || "").trim();
@@ -8448,12 +8508,14 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       !stillOpen &&
       (comboboxValueCommitted(element, pickText) ||
         comboboxValueCommitted(element, query) ||
+        comboboxValueCommitted(element, desiredRaw) ||
+        looksLikePlacePick(display) ||
+        looksLikePlacePick(inputVal) ||
         (Boolean(display) &&
           cityLow &&
           display.toLowerCase().includes(cityLow) &&
           display.toLowerCase() !== query.toLowerCase()) ||
         (Boolean(inputVal) &&
-          !stillOpen &&
           ((pickLow && inputVal.toLowerCase() === pickLow) ||
             (cityLow && inputVal.toLowerCase().includes(cityLow) && /,/.test(inputVal)))));
     log(
@@ -8461,8 +8523,14 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         ? `5 SUCCESS display="${display || inputVal}"`
         : `5 FAILED verify display="${display}" input="${inputVal}" expanded=${stillOpen}`
     );
-    if (ok) await dismissOpenGreenhouseComboboxes(element);
-    else {
+    if (ok) {
+      try {
+        element.blur();
+      } catch {
+        /* ignore */
+      }
+      await dismissOpenGreenhouseComboboxes(element);
+    } else {
       const esc = { key: "Escape", code: "Escape", bubbles: true, cancelable: true };
       element.dispatchEvent(new KeyboardEvent("keydown", esc));
       element.dispatchEvent(new KeyboardEvent("keyup", esc));
@@ -8595,6 +8663,25 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       comboboxTrace(element, `skip display already committed -> "${desiredText}"`, { displayAtStart });
       return true;
     }
+    // Places/Ashby location before clear/open — a prior Masovian pick must not be wiped
+    // because "Warsaw, Poland" ≠ display string (20261210T060542Z).
+    {
+      const earlyPlaces =
+        (typeof isAshbyLocationField === "function" && isAshbyLocationField(element)) ||
+        (element.id && /^(candidate-location|_systemfield_location)$/i.test(element.id)) ||
+        (element.closest &&
+          element.closest(
+            'spl-autocomplete, oc-location-autocomplete, oc-location-autocomplete-wrapper, [data-test="location-autocomplete"]'
+          )) ||
+        (/location\s*\(\s*city\s*\)/i.test(comboboxFieldLabel(element) || "") &&
+          !/relocat|plans|based (in|outside)|willing to (move|relocate)/i.test(
+            comboboxFieldLabel(element) || ""
+          ));
+      if (earlyPlaces) {
+        comboboxTrace(element, `early Places path -> "${desiredText}"`, { displayAtStart });
+        return await fillGreenhouseLocationPlaces(element, desiredText, comboboxOpenTarget(element));
+      }
+    }
     const hearAboutField =
       (typeof detectCategory === "function" && detectCategory(comboboxFieldLabel(element)) === "hear_about") ||
       /\bfirst find out about this (job|role|position)\b/i.test(comboboxFieldLabel(element) || "");
@@ -8634,11 +8721,14 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     comboboxTrace(element, `open/fill attempt -> "${desiredText}"`, { displayBefore: displayAtStart });
     // Wrong chip already selected (Pinpoint Country default Poland vs profile Romania): clear
     // first — otherwise type-to-filter never replaces the single-value.
+    // Never clear Places/Ashby location here — "Warsaw, Poland" vs committed
+    // "Warsaw, Masovian…" used to fail the match and wipe a good pick (20261210T060542Z).
     if (
       displayAtStart &&
       !isGenericSelectPlaceholder(displayAtStart) &&
       !comboboxValueCommitted(element, desiredText) &&
-      !isPhoneDialCodePicker(element)
+      !isPhoneDialCodePicker(element) &&
+      !(typeof isLocationTypeaheadInput === "function" && isLocationTypeaheadInput(element))
     ) {
       // Consent synonym retries ("Confirm" → "I Confirm" → "I agree") must not wipe a real
       // affirmative option that already committed (Suvoda: cleared "YES, I consent" thrice).
@@ -14137,7 +14227,7 @@ async function fillGeneratedAnswersInPage(answers) {
     el.dispatchEvent(new MouseEvent("click", opts));
   }
 
-  // Kept in sync with runAutofillInPage trustedClick (Fabric/Bamboo CDP fallback).
+  // Kept in sync with runAutofillInPage trustedClick — synthetic only (no chrome.debugger).
   function trustedClick(el) {
     return new Promise((resolve) => {
       if (!el || typeof el.getBoundingClientRect !== "function") {
@@ -14149,17 +14239,9 @@ async function fillGeneratedAnswersInPage(answers) {
         resolve(false);
         return;
       }
-      const x = r.left + r.width / 2;
-      const y = r.top + r.height / 2;
       try {
-        if (typeof chrome === "undefined" || !chrome.runtime || !chrome.runtime.sendMessage) {
-          resolve(false);
-          return;
-        }
-        chrome.runtime.sendMessage({ type: "TRUSTED_CLICK", x, y }, (resp) => {
-          if (chrome.runtime.lastError) resolve(false);
-          else resolve(Boolean(resp && resp.ok));
-        });
+        simulateClick(el);
+        resolve(true);
       } catch {
         resolve(false);
       }
@@ -14766,6 +14848,29 @@ async function fillGeneratedAnswersInPage(answers) {
     return out;
   }
 
+  // Places picks expand the profile city ("Warsaw, Poland" → "Warsaw, Masovian Voivodeship,
+  // Poland"). Neither string includes the other, so a naive includes() treated a good pick as
+  // uncommitted and clearReactSelectSelection wiped it before refill (20261210T060542Z).
+  function locationPlacesDisplayMatches(display, desiredText) {
+    const cur = String(display || "").toLowerCase().trim();
+    const want = String(desiredText || "").toLowerCase().trim();
+    if (!cur || !want) return false;
+    if (cur === want || cur.includes(want) || want.includes(cur)) return true;
+    if (cur.startsWith(want + ",") || cur.startsWith(want + " ")) return true;
+    if (want.startsWith(cur + ",") || want.startsWith(cur + " ")) return true;
+    const cityWant = want.split(",")[0].trim();
+    const cityCur = cur.split(",")[0].trim();
+    if (
+      cityWant &&
+      cityCur &&
+      cityWant === cityCur &&
+      (/,/.test(cur) || cur.length >= cityWant.length)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   function comboboxValueCommitted(element, desiredText) {
     if (isSuccessFactorsPicklist(element) && successFactorsPicklistAlreadySet(element, desiredText)) {
       return true;
@@ -14807,6 +14912,13 @@ async function fillGeneratedAnswersInPage(answers) {
     const target = (desiredText || "").toLowerCase().trim();
     const cur = display.toLowerCase();
     if (cur === target || cur.startsWith(target + ",") || cur.startsWith(target + " ")) return true;
+    if (
+      typeof isLocationTypeaheadInput === "function" &&
+      isLocationTypeaheadInput(element) &&
+      locationPlacesDisplayMatches(display, desiredText)
+    ) {
+      return true;
+    }
     const isDialPicker =
       (element.closest && element.closest(".phone-input__country")) ||
       (typeof isPhoneDialCodePicker === "function" && isPhoneDialCodePicker(element));
@@ -15062,12 +15174,14 @@ async function fillGeneratedAnswersInPage(answers) {
   // nativeSet blurs after typing which cancels Places (confirmed live: open/close with no
   // visible "Warsaw" typing and empty waits).
   async function fillGreenhouseLocationPlaces(element, desiredText, controlEl) {
-    let query = String(desiredText || "").trim();
+    const desiredRaw = String(desiredText || "").trim();
+    let query = desiredRaw;
     // Greenhouse Places: "Warsaw, Poland" returns 0 predictions for ~35s; bare city maps to
     // "Warsaw, Mazowieckie, Poland" immediately (lokainc 20260813T112331Z).
     if (
       (element.id && /^(candidate-location|_systemfield_location)$/i.test(element.id)) ||
-      /location\s*\(\s*city\s*\)/i.test((element.getAttribute && element.getAttribute("aria-label")) || "")
+      /location\s*\(\s*city\s*\)/i.test((element.getAttribute && element.getAttribute("aria-label")) || "") ||
+      (typeof isAshbyLocationField === "function" && isAshbyLocationField(element))
     ) {
       const city = query.split(",")[0].trim();
       if (city) query = city;
@@ -15086,7 +15200,13 @@ async function fillGeneratedAnswersInPage(answers) {
       log("abort - empty query");
       return false;
     }
-    if (comboboxValueCommitted(element, query)) {
+    // Match profile "Warsaw, Poland" OR city "Warsaw" against Places "Warsaw, Masovian…".
+    if (
+      comboboxValueCommitted(element, desiredRaw) ||
+      comboboxValueCommitted(element, query) ||
+      locationPlacesDisplayMatches(reactSelectDisplayValue(element), desiredRaw) ||
+      locationPlacesDisplayMatches(reactSelectDisplayValue(element), query)
+    ) {
       log("already committed");
       return true;
     }
@@ -15181,8 +15301,8 @@ async function fillGeneratedAnswersInPage(answers) {
     simulateClick(toggle);
     await sleep(220);
     if (element.getAttribute("aria-expanded") !== "true") {
-      log("1b not expanded - trustedClick");
-      await trustedClick(toggle);
+      log("1b not expanded - click again");
+      simulateClick(toggle);
       await sleep(280);
     }
     log("1c after open");
@@ -15267,26 +15387,67 @@ async function fillGeneratedAnswersInPage(answers) {
     const pickText = (match.textContent || "").replace(/\s+/g, " ").trim();
     log(`4 selecting "${pickText}"`);
     await commitComboboxOption(match, controlEl || element);
-    // Ashby autocomplete often keeps aria-expanded=true after a synthetic option click —
-    // Enter closes/commits (20261210T053526Z SUCCESS while still expanded → empty value).
+    await sleep(200);
+    const readDisp = () =>
+      String(reactSelectDisplayValue(element) || element.value || "")
+        .replace(/\s+/g, " ")
+        .trim();
+    const looksLikePlacePick = (text) => {
+      const t = String(text || "").trim();
+      if (!t) return false;
+      return (
+        locationPlacesDisplayMatches(t, pickText) ||
+        locationPlacesDisplayMatches(t, query) ||
+        (cityOnly && t.toLowerCase().includes(cityOnly) && /,/.test(t))
+      );
+    };
+    // Ashby: Enter while still on filter text commits; Enter/re-click after a real place
+    // value can reopen the dropdown and clear it (20261210T060542Z). Prefer blur when
+    // the Places label is already present.
+    let afterPick = readDisp();
     if (element.getAttribute("aria-expanded") === "true") {
-      try {
-        element.focus();
-        for (const type of ["keydown", "keyup"]) {
-          element.dispatchEvent(
-            new KeyboardEvent(type, { key: "Enter", code: "Enter", keyCode: 13, bubbles: true, cancelable: true })
-          );
+      if (looksLikePlacePick(afterPick)) {
+        try {
+          element.blur();
+        } catch {
+          /* ignore */
         }
+        await sleep(180);
+      } else {
+        try {
+          element.focus();
+          for (const type of ["keydown", "keyup"]) {
+            element.dispatchEvent(
+              new KeyboardEvent(type, {
+                key: "Enter",
+                code: "Enter",
+                keyCode: 13,
+                bubbles: true,
+                cancelable: true,
+              })
+            );
+          }
+        } catch {
+          /* ignore */
+        }
+        await sleep(200);
+      }
+    }
+    afterPick = readDisp();
+    if (element.getAttribute("aria-expanded") === "true" && !looksLikePlacePick(afterPick)) {
+      simulateClick(match);
+      await sleep(250);
+    }
+    afterPick = readDisp();
+    if (element.getAttribute("aria-expanded") === "true" && looksLikePlacePick(afterPick)) {
+      try {
+        element.blur();
       } catch {
         /* ignore */
       }
-      await sleep(200);
+      await sleep(120);
     }
-    if (element.getAttribute("aria-expanded") === "true") {
-      await trustedClick(match);
-      await sleep(250);
-    }
-    await sleep(200);
+    await sleep(120);
     const stillOpen = element.getAttribute("aria-expanded") === "true";
     const display = reactSelectDisplayValue(element);
     const inputVal = String(element.value || "").trim();
@@ -15297,12 +15458,14 @@ async function fillGeneratedAnswersInPage(answers) {
       !stillOpen &&
       (comboboxValueCommitted(element, pickText) ||
         comboboxValueCommitted(element, query) ||
+        comboboxValueCommitted(element, desiredRaw) ||
+        looksLikePlacePick(display) ||
+        looksLikePlacePick(inputVal) ||
         (Boolean(display) &&
           cityLow &&
           display.toLowerCase().includes(cityLow) &&
           display.toLowerCase() !== query.toLowerCase()) ||
         (Boolean(inputVal) &&
-          !stillOpen &&
           ((pickLow && inputVal.toLowerCase() === pickLow) ||
             (cityLow && inputVal.toLowerCase().includes(cityLow) && /,/.test(inputVal)))));
     log(
@@ -15310,8 +15473,14 @@ async function fillGeneratedAnswersInPage(answers) {
         ? `5 SUCCESS display="${display || inputVal}"`
         : `5 FAILED verify display="${display}" input="${inputVal}" expanded=${stillOpen}`
     );
-    if (ok) await dismissOpenGreenhouseComboboxes(element);
-    else {
+    if (ok) {
+      try {
+        element.blur();
+      } catch {
+        /* ignore */
+      }
+      await dismissOpenGreenhouseComboboxes(element);
+    } else {
       const esc = { key: "Escape", code: "Escape", bubbles: true, cancelable: true };
       element.dispatchEvent(new KeyboardEvent("keydown", esc));
       element.dispatchEvent(new KeyboardEvent("keyup", esc));
@@ -15433,6 +15602,25 @@ async function fillGeneratedAnswersInPage(answers) {
     }
     if (isReactSelectAlreadySet(element, desiredText)) return true;
     const displayAtStart = reactSelectDisplayValue(element);
+    if (comboboxHasDisplayValue(element) && comboboxValueCommitted(element, desiredText)) {
+      return true;
+    }
+    {
+      const earlyPlaces =
+        (typeof isAshbyLocationField === "function" && isAshbyLocationField(element)) ||
+        (element.id && /^(candidate-location|_systemfield_location)$/i.test(element.id)) ||
+        (element.closest &&
+          element.closest(
+            'spl-autocomplete, oc-location-autocomplete, oc-location-autocomplete-wrapper, [data-test="location-autocomplete"]'
+          )) ||
+        (/location\s*\(\s*city\s*\)/i.test(comboboxFieldLabel(element) || "") &&
+          !/relocat|plans|based (in|outside)|willing to (move|relocate)/i.test(
+            comboboxFieldLabel(element) || ""
+          ));
+      if (earlyPlaces) {
+        return await fillGreenhouseLocationPlaces(element, desiredText, comboboxOpenTarget(element));
+      }
+    }
     const hearAboutField =
       (typeof detectCategory === "function" && detectCategory(comboboxFieldLabel(element)) === "hear_about") ||
       /\bfirst find out about this (job|role|position)\b/i.test(comboboxFieldLabel(element) || "");

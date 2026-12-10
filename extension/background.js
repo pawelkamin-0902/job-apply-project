@@ -65,8 +65,9 @@ chrome.tabs.onCreated.addListener((tab) => {
 // next time it's actually switched to, instead of all of them being swept eagerly at once.
 chrome.tabs.onActivated.addListener(({ tabId }) => makeSidePanelPerTab(tabId));
 
-// CDP trusted click — used only for gpt-auto Send on chatgpt.com (see runChatGptPrompt). Auto
-// Fill comboboxes do not use this. Side panel passes tabId explicitly; page scripts may pass via sender.tab.
+// CDP trusted click — used only for gpt-auto Send on chatgpt.com (see runChatGptPrompt /
+// trustedClickTab). Auto Fill uses synthetic clicks only so the job tab never shows the
+// "Chrome is being controlled by automated test software" debugger banner.
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || message.type !== "TRUSTED_CLICK") return false;
   const tabId = message.tabId !== undefined ? message.tabId : sender.tab && sender.tab.id;
