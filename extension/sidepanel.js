@@ -837,8 +837,9 @@ async function runChatGptPromptExclusive(prompt, deleteConversation = true, onPr
     }
   }
 
-  // Only leave ChatGPT if WE made it focused — return to wherever the user was looking,
-  // not necessarily this panel's job tab (parallel Generate JSON must not steal focus).
+  // Only leave ChatGPT if WE made it the active tab — return to wherever the user was looking.
+  // Never windows.update({ focused: true }): that yanks the OS focus away from other apps
+  // (user report: cannot open/use other applications while GPT is opening).
   async function leaveChatGptIfFocused() {
     const returnId = focusReturnTabId != null ? focusReturnTabId : previousTabId;
     if (returnId == null) return;
@@ -846,26 +847,49 @@ async function runChatGptPromptExclusive(prompt, deleteConversation = true, onPr
       const gpt = await chrome.tabs.get(tab.id);
       if (!(gpt && gpt.active)) return;
       await chrome.tabs.update(returnId, { active: true });
-      const winId = focusReturnWindowId != null ? focusReturnWindowId : previousWindowId;
-      if (winId != null) {
-        try {
-          await chrome.windows.update(winId, { focused: true });
-        } catch {
-          /* ignore */
-        }
-      }
     } catch {
       /* tabs may be gone */
     }
   }
 
+  // Last-resort for CDP Send only — still never focus the browser window.
   async function activateGptBriefly() {
-    appendGptRunLog(`FOCUS_WAKE chatgpt tab ${tab.id}`);
+    appendGptRunLog(`FOCUS_WAKE chatgpt tab ${tab.id} (tab only, no window focus)`);
     await snapshotFocusReturn();
     try {
       await chrome.tabs.update(tab.id, { active: true });
     } catch (err) {
       appendGptRunLog(`FOCUS_WAKE failed`, err && err.message ? err.message : err);
+    }
+  }
+
+  // Background hydrate nudge — no tab activate, no window focus (user must keep using other apps).
+  async function nudgeGptInBackground() {
+    appendGptRunLog(`BG_NUDGE chatgpt tab ${tab.id} (no focus steal)`);
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          try {
+            window.dispatchEvent(new Event("focus"));
+          } catch {
+            /* ignore */
+          }
+          try {
+            document.dispatchEvent(new Event("visibilitychange"));
+          } catch {
+            /* ignore */
+          }
+          try {
+            window.scrollBy(0, 1);
+            window.scrollBy(0, -1);
+          } catch {
+            /* ignore */
+          }
+        },
+      });
+    } catch (err) {
+      appendGptRunLog(`BG_NUDGE failed`, err && err.message ? err.message : err);
     }
   }
 
@@ -971,25 +995,25 @@ async function runChatGptPromptExclusive(prompt, deleteConversation = true, onPr
             (lastProbe.reason === "no-composer" || (Number(lastProbe.bodyLen) || 0) < 800);
           if (stuckNoComposer) noComposerStreak += 1;
           else noComposerStreak = 0;
-          const shouldWake =
+          // Never activate/focus the GPT tab while waiting — that steals the OS/Chrome focus
+          // and blocks using other apps (user report). Nudge in the background only.
+          const shouldNudge =
             wakeCount < 3 &&
             ((blankStreak >= 4 && wakeCount === 0) ||
               noComposerStreak >= (wakeCount === 0 ? 6 : 10));
-          if (shouldWake) {
+          if (shouldNudge) {
             wakeCount += 1;
             blankStreak = 0;
             noComposerStreak = 0;
             notify(
               wakeCount === 1
-                ? "ChatGPT composer not ready in background — brief wake, then leave GPT if focused..."
-                : `ChatGPT still not ready — wake #${wakeCount}...`
+                ? "ChatGPT composer not ready — background nudge (no focus steal)..."
+                : `ChatGPT still not ready — background nudge #${wakeCount}...`
             );
-            await activateGptBriefly();
-            await new Promise((resolve) => setTimeout(resolve, wakeCount === 1 ? 2000 : 2500));
-            await leaveChatGptIfFocused();
-            appendGptRunLog(`FOCUS_LEAVE after ready-wake #${wakeCount}`);
-            assertGptTabOpen("ready-wake");
-            await snapshotGptTabHtml(tab.id, wakeCount === 1 ? "blank-wake" : `ready-wake-${wakeCount}`);
+            await nudgeGptInBackground();
+            await new Promise((resolve) => setTimeout(resolve, 800));
+            assertGptTabOpen("ready-nudge");
+            await snapshotGptTabHtml(tab.id, wakeCount === 1 ? "blank-nudge" : `ready-nudge-${wakeCount}`);
           }
           const readyLine = JSON.stringify({
             composer: Boolean(lastProbe && lastProbe.composer),
@@ -1081,13 +1105,17 @@ async function runChatGptPromptExclusive(prompt, deleteConversation = true, onPr
     let submitted = Boolean(sendResult.submitted);
     if (!submitted && sendResult.sendX != null && sendResult.sendY != null) {
       notify("phase1: trusted Send click...");
-      // CDP click needs the GPT tab briefly visible; then return to wherever the user was.
-      await activateGptBriefly();
-      const clicked = await trustedClickTab(tab.id, sendResult.sendX, sendResult.sendY);
+      // Prefer CDP without activating the tab (keeps other apps usable). Only if that fails,
+      // briefly activate the GPT tab — never focus the browser window.
+      let clicked = await trustedClickTab(tab.id, sendResult.sendX, sendResult.sendY);
+      if (!clicked) {
+        await activateGptBriefly();
+        clicked = await trustedClickTab(tab.id, sendResult.sendX, sendResult.sendY);
+        await leaveChatGptIfFocused();
+        appendGptRunLog("FOCUS_LEAVE after trusted Send fallback");
+      }
       notify(`phase1: trusted Send click -> ${clicked ? "ok" : "failed"}`);
       await new Promise((resolve) => setTimeout(resolve, 450));
-      await leaveChatGptIfFocused();
-      appendGptRunLog("FOCUS_LEAVE after trusted Send");
       try {
         const [verifyInj] = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
