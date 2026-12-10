@@ -8335,12 +8335,16 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
   async function fillGreenhouseLocationPlaces(element, desiredText, controlEl) {
     const desiredRaw = String(desiredText || "").trim();
     let query = desiredRaw;
+    const ashbyCountryField =
+      typeof isAshbyCountryLocationField === "function" && isAshbyCountryLocationField(element);
     // Greenhouse Places: "Warsaw, Poland" returns 0 predictions for ~35s; bare city maps to
     // "Warsaw, Mazowieckie, Poland" immediately (lokainc 20260813T112331Z).
+    // Country-worded Ashby location must NOT take the city token (20261210T091501Z).
     if (
-      (element.id && /^(candidate-location|_systemfield_location)$/i.test(element.id)) ||
-      /location\s*\(\s*city\s*\)/i.test((element.getAttribute && element.getAttribute("aria-label")) || "") ||
-      (typeof isAshbyLocationField === "function" && isAshbyLocationField(element))
+      !ashbyCountryField &&
+      ((element.id && /^(candidate-location|_systemfield_location)$/i.test(element.id)) ||
+        /location\s*\(\s*city\s*\)/i.test((element.getAttribute && element.getAttribute("aria-label")) || "") ||
+        (typeof isAshbyLocationField === "function" && isAshbyLocationField(element)))
     ) {
       const city = query.split(",")[0].trim();
       if (city) query = city;
@@ -8363,23 +8367,46 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       String(reactSelectDisplayValue(element) || element.value || "")
         .replace(/\s+/g, " ")
         .trim();
+    const ashbyCountryEarly =
+      typeof isAshbyCountryLocationField === "function" && isAshbyCountryLocationField(element);
     // Match profile "Warsaw, Poland" OR city "Warsaw" against Places "Warsaw, Masovian…".
-    // Also honor data-af-places-committed so GPT/second passes never reopen (20261210T062547Z).
-    if (
-      element.getAttribute("data-af-places-committed") === "1" ||
+    // Honor data-af-places-committed only when a real value is still present — empty +
+    // committed=1 after Floating-UI Dismiss wiped country (20261210T091501Z).
+    const liveNow = readLive();
+    const committedFlag = element.getAttribute("data-af-places-committed") === "1";
+    const reallyFilled =
+      (typeof locationFieldAlreadyFilled === "function" &&
+        locationFieldAlreadyFilled(element, desiredRaw)) ||
       comboboxValueCommitted(element, desiredRaw) ||
       comboboxValueCommitted(element, query) ||
-      locationPlacesDisplayMatches(readLive(), desiredRaw) ||
-      locationPlacesDisplayMatches(readLive(), query)
-    ) {
+      locationPlacesDisplayMatches(liveNow, desiredRaw) ||
+      locationPlacesDisplayMatches(liveNow, query) ||
+      (ashbyCountryEarly &&
+        liveNow &&
+        (liveNow.toLowerCase() === query.toLowerCase() ||
+          liveNow.toLowerCase() === desiredRaw.toLowerCase() ||
+          locationPlacesDisplayMatches(liveNow, query)));
+    if (committedFlag && !reallyFilled) {
+      log("committed flag but empty/mismatch — clearing to refill", {
+        live: liveNow,
+        ashbyCountry: ashbyCountryEarly,
+      });
+      try {
+        element.removeAttribute("data-af-places-committed");
+        element.removeAttribute("data-af-places-lock");
+        element.readOnly = false;
+      } catch {
+        /* ignore */
+      }
+    } else if (reallyFilled) {
       log("already committed");
       try {
         element.setAttribute("data-af-places-committed", "1");
       } catch {
         /* ignore */
       }
-      // Never Escape after commit. Blur + outside click; lock against later refocus reopen
-      // (20261210T071048Z settled closed then opened again with value intact).
+      // Never Escape after commit. Country: blur only — Floating-UI Dismiss / outside-click
+      // clears bare "Poland" (20261210T091501Z). City Places may dismiss an open list.
       try {
         element.blur();
       } catch {
@@ -8410,7 +8437,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       } catch {
         /* ignore */
       }
-      if (element.getAttribute("aria-expanded") === "true") {
+      if (!ashbyCountryEarly && element.getAttribute("aria-expanded") === "true") {
         try {
           for (const portal of document.querySelectorAll("[data-floating-ui-portal]")) {
             for (const btn of portal.querySelectorAll("button")) {
@@ -8884,7 +8911,65 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       } catch {
         /* ignore */
       }
-      if (ashbyLoc) {
+      if (ashbyLoc && ashbyCountry) {
+        // Country autocomplete: blur + readOnly only. Floating-UI Dismiss / outside-click
+        // clears bare "Poland" (20261210T091501Z SUCCESS then value="" committed=1).
+        try {
+          element.blur();
+        } catch {
+          /* ignore */
+        }
+        try {
+          element.readOnly = true;
+          element.setAttribute("data-af-places-lock", "1");
+        } catch {
+          /* ignore */
+        }
+        const blockCountryReopen = (ev) => {
+          if (element.getAttribute("data-af-places-committed") !== "1") return;
+          try {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+          } catch {
+            /* ignore */
+          }
+          try {
+            element.blur();
+          } catch {
+            /* ignore */
+          }
+        };
+        try {
+          element.addEventListener("focus", blockCountryReopen, true);
+          element.addEventListener("focusin", blockCountryReopen, true);
+          element.addEventListener("mousedown", blockCountryReopen, true);
+          element.addEventListener("click", blockCountryReopen, true);
+        } catch {
+          /* ignore */
+        }
+        await sleep(120);
+        const stillCountry = String(element.value || reactSelectDisplayValue(element) || "").trim();
+        const countryOk =
+          stillCountry &&
+          (stillCountry.toLowerCase() === String(query || "").toLowerCase() ||
+            locationPlacesDisplayMatches(stillCountry, query) ||
+            locationPlacesDisplayMatches(stillCountry, desiredRaw));
+        if (!countryOk) {
+          log(`5c FAIL country value lost after blur input="${stillCountry}"`);
+          try {
+            element.removeAttribute("data-af-places-committed");
+            element.removeAttribute("data-af-places-lock");
+            element.readOnly = false;
+          } catch {
+            /* ignore */
+          }
+          ok = false;
+        } else {
+          log(
+            `5c country settled input="${stillCountry}" expanded=${element.getAttribute("aria-expanded")} locked=1`
+          );
+        }
+      } else if (ashbyLoc) {
         // Keep committed place. Escape clears it. Focus-lock alone is not enough — Ashby can
         // reopen the floating list later with value intact (20261210T071356Z locked=1 still
         // aria-expanded=true). Use: readOnly + Floating-UI Dismiss click + watch/re-close.
@@ -15923,12 +16008,16 @@ async function fillGeneratedAnswersInPage(answers) {
   async function fillGreenhouseLocationPlaces(element, desiredText, controlEl) {
     const desiredRaw = String(desiredText || "").trim();
     let query = desiredRaw;
+    const ashbyCountryField =
+      typeof isAshbyCountryLocationField === "function" && isAshbyCountryLocationField(element);
     // Greenhouse Places: "Warsaw, Poland" returns 0 predictions for ~35s; bare city maps to
     // "Warsaw, Mazowieckie, Poland" immediately (lokainc 20260813T112331Z).
+    // Country-worded Ashby location must NOT take the city token (20261210T091501Z).
     if (
-      (element.id && /^(candidate-location|_systemfield_location)$/i.test(element.id)) ||
-      /location\s*\(\s*city\s*\)/i.test((element.getAttribute && element.getAttribute("aria-label")) || "") ||
-      (typeof isAshbyLocationField === "function" && isAshbyLocationField(element))
+      !ashbyCountryField &&
+      ((element.id && /^(candidate-location|_systemfield_location)$/i.test(element.id)) ||
+        /location\s*\(\s*city\s*\)/i.test((element.getAttribute && element.getAttribute("aria-label")) || "") ||
+        (typeof isAshbyLocationField === "function" && isAshbyLocationField(element)))
     ) {
       const city = query.split(",")[0].trim();
       if (city) query = city;
@@ -15951,23 +16040,46 @@ async function fillGeneratedAnswersInPage(answers) {
       String(reactSelectDisplayValue(element) || element.value || "")
         .replace(/\s+/g, " ")
         .trim();
+    const ashbyCountryEarly =
+      typeof isAshbyCountryLocationField === "function" && isAshbyCountryLocationField(element);
     // Match profile "Warsaw, Poland" OR city "Warsaw" against Places "Warsaw, Masovian…".
-    // Also honor data-af-places-committed so GPT/second passes never reopen (20261210T062547Z).
-    if (
-      element.getAttribute("data-af-places-committed") === "1" ||
+    // Honor data-af-places-committed only when a real value is still present — empty +
+    // committed=1 after Floating-UI Dismiss wiped country (20261210T091501Z).
+    const liveNow = readLive();
+    const committedFlag = element.getAttribute("data-af-places-committed") === "1";
+    const reallyFilled =
+      (typeof locationFieldAlreadyFilled === "function" &&
+        locationFieldAlreadyFilled(element, desiredRaw)) ||
       comboboxValueCommitted(element, desiredRaw) ||
       comboboxValueCommitted(element, query) ||
-      locationPlacesDisplayMatches(readLive(), desiredRaw) ||
-      locationPlacesDisplayMatches(readLive(), query)
-    ) {
+      locationPlacesDisplayMatches(liveNow, desiredRaw) ||
+      locationPlacesDisplayMatches(liveNow, query) ||
+      (ashbyCountryEarly &&
+        liveNow &&
+        (liveNow.toLowerCase() === query.toLowerCase() ||
+          liveNow.toLowerCase() === desiredRaw.toLowerCase() ||
+          locationPlacesDisplayMatches(liveNow, query)));
+    if (committedFlag && !reallyFilled) {
+      log("committed flag but empty/mismatch — clearing to refill", {
+        live: liveNow,
+        ashbyCountry: ashbyCountryEarly,
+      });
+      try {
+        element.removeAttribute("data-af-places-committed");
+        element.removeAttribute("data-af-places-lock");
+        element.readOnly = false;
+      } catch {
+        /* ignore */
+      }
+    } else if (reallyFilled) {
       log("already committed");
       try {
         element.setAttribute("data-af-places-committed", "1");
       } catch {
         /* ignore */
       }
-      // Never Escape after commit. Blur + outside click; lock against later refocus reopen
-      // (20261210T071048Z settled closed then opened again with value intact).
+      // Never Escape after commit. Country: blur only — Floating-UI Dismiss / outside-click
+      // clears bare "Poland" (20261210T091501Z). City Places may dismiss an open list.
       try {
         element.blur();
       } catch {
@@ -15998,7 +16110,7 @@ async function fillGeneratedAnswersInPage(answers) {
       } catch {
         /* ignore */
       }
-      if (element.getAttribute("aria-expanded") === "true") {
+      if (!ashbyCountryEarly && element.getAttribute("aria-expanded") === "true") {
         try {
           for (const portal of document.querySelectorAll("[data-floating-ui-portal]")) {
             for (const btn of portal.querySelectorAll("button")) {
@@ -16472,7 +16584,65 @@ async function fillGeneratedAnswersInPage(answers) {
       } catch {
         /* ignore */
       }
-      if (ashbyLoc) {
+      if (ashbyLoc && ashbyCountry) {
+        // Country autocomplete: blur + readOnly only. Floating-UI Dismiss / outside-click
+        // clears bare "Poland" (20261210T091501Z SUCCESS then value="" committed=1).
+        try {
+          element.blur();
+        } catch {
+          /* ignore */
+        }
+        try {
+          element.readOnly = true;
+          element.setAttribute("data-af-places-lock", "1");
+        } catch {
+          /* ignore */
+        }
+        const blockCountryReopen = (ev) => {
+          if (element.getAttribute("data-af-places-committed") !== "1") return;
+          try {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+          } catch {
+            /* ignore */
+          }
+          try {
+            element.blur();
+          } catch {
+            /* ignore */
+          }
+        };
+        try {
+          element.addEventListener("focus", blockCountryReopen, true);
+          element.addEventListener("focusin", blockCountryReopen, true);
+          element.addEventListener("mousedown", blockCountryReopen, true);
+          element.addEventListener("click", blockCountryReopen, true);
+        } catch {
+          /* ignore */
+        }
+        await sleep(120);
+        const stillCountry = String(element.value || reactSelectDisplayValue(element) || "").trim();
+        const countryOk =
+          stillCountry &&
+          (stillCountry.toLowerCase() === String(query || "").toLowerCase() ||
+            locationPlacesDisplayMatches(stillCountry, query) ||
+            locationPlacesDisplayMatches(stillCountry, desiredRaw));
+        if (!countryOk) {
+          log(`5c FAIL country value lost after blur input="${stillCountry}"`);
+          try {
+            element.removeAttribute("data-af-places-committed");
+            element.removeAttribute("data-af-places-lock");
+            element.readOnly = false;
+          } catch {
+            /* ignore */
+          }
+          ok = false;
+        } else {
+          log(
+            `5c country settled input="${stillCountry}" expanded=${element.getAttribute("aria-expanded")} locked=1`
+          );
+        }
+      } else if (ashbyLoc) {
         // Keep committed place. Escape clears it. Focus-lock alone is not enough — Ashby can
         // reopen the floating list later with value intact (20261210T071356Z locked=1 still
         // aria-expanded=true). Use: readOnly + Floating-UI Dismiss click + watch/re-close.
@@ -20437,8 +20607,14 @@ function coerceSelectAnswers(answer, options, multi) {
   return picked;
 }
 
+let autofillRunInFlight = false;
 el("autofillBtn").addEventListener("click", async () => {
   const resultEl = el("autofillResult");
+  if (autofillRunInFlight) {
+    resultEl.textContent = "Auto Fill already running — wait for it to finish.";
+    return;
+  }
+  autofillRunInFlight = true;
   resultEl.textContent = "Detecting fields...";
   el("autofillBtn").disabled = true;
   try {
@@ -20858,9 +21034,8 @@ el("autofillBtn").addEventListener("click", async () => {
       });
     }
 
-    // Optional second pass: only after the first GPT/select batch wrote something, and only
-    // open a second ChatGPT tab if leftovers still need answers. Never when everything from
-    // the first batch is already filled (no "confirm" GPT / no City double-open).
+    // Optional second pass: re-run profile fill for leftovers. Never open a second ChatGPT
+    // answers tab in the same Auto Fill click (20261210T091501Z).
     let remainingGenerated = 0;
     const filledAfterFirstGpt = new Set(finalFills.map((f) => `${f.frameId}:${f.idx}`));
     const stillNeedsGptAfterFirst = allUnmatched.some(
@@ -20922,86 +21097,12 @@ el("autofillBtn").addEventListener("click", async () => {
             multi: Boolean(c.multi) && !isHearAboutQuestion(c.label),
           })),
         ];
-        // Second GPT only when leftovers still need answers — not when remCandidates is empty.
+        // One ChatGPT tab per Auto Fill click — never open a second answers tab for leftovers
+        // (20261210T091501Z: GPT opened twice). Remaining fields stay in needs-human.
         if (remCandidates.length) {
-          resultEl.textContent = `Answering ${remCandidates.length} remaining question(s) via GPT...`;
-          const isHeadless = settings.answer_provider === "gpt-auto-headless";
-          const jobDescription = el("jobDescription").value.trim();
-          const company = el("company").value.trim();
-          const promptData = await apiFetch("/prompt-preview-answers", {
-            method: "POST",
-            body: JSON.stringify({
-              questions: remCandidates.map((c) => c.label),
-              job_description: jobDescription,
-              company,
-              options_per_question: remCandidates.map((c) => (c.kind === "select" ? c.options : null)),
-              multi_per_question: remCandidates.map((c) => (c.kind === "select" ? Boolean(c.multi) : false)),
-              max_length_per_question: remCandidates.map((c) =>
-                typeof c.maxLength === "number" && c.maxLength > 0 && c.maxLength < 5000 ? c.maxLength : null
-              ),
-              resume: tailoredResume,
-              resume_text: uploadedResumeText,
-            }),
-          });
-          const { delete_gpt_conversations: deleteConversation = true } = await apiFetch("/settings");
-          const combined = `${promptData.system_prompt}\n\n${promptData.user_message}`;
-          const remBaseStatus = resultEl.textContent;
-          const rawResponse = isHeadless
-            ? await runChatGptPromptHeadless(combined, deleteConversation)
-            : await runChatGptPrompt(combined, deleteConversation, (step) => {
-                resultEl.textContent = `${remBaseStatus}\n[${new Date().toLocaleTimeString()}] ${step}`;
-              }, "answers");
-          let parsed;
-          try {
-            const cleaned = sanitizeJsonControlChars(stripJsonFences(rawResponse));
-            try {
-              parsed = JSON.parse(cleaned);
-            } catch (firstErr) {
-              const extracted = extractFirstJsonValue(cleaned);
-              if (extracted === cleaned) throw firstErr;
-              parsed = JSON.parse(extracted);
-            }
-          } catch (err) {
-            throw new Error(`Remaining-fields GPT reply wasn't valid JSON (${err.message})`);
-          }
-          const answers = Array.isArray(parsed && parsed.answers) ? parsed.answers : [];
-          const byQuestionNumber = new Map();
-          answers.forEach((ans, i) => {
-            const n = Number(ans && ans.question_number);
-            const key = Number.isInteger(n) && n >= 1 && n <= remCandidates.length ? n : i + 1;
-            if (!byQuestionNumber.has(key)) byQuestionNumber.set(key, ans);
-          });
-          const remFills = [];
-          remCandidates.forEach((item, i) => {
-            const ans = byQuestionNumber.get(i + 1);
-            if (!ans || ans.answerable === false || !ans.answer) return;
-            let value = stripFormAnswerMarkdown(String(ans.answer));
-            if (item.kind === "select") {
-              const picked = coerceSelectAnswersForField(item.label, value, item.options, Boolean(item.multi));
-              if (!picked.length) return;
-              value = picked.join(", ");
-            }
-            remFills.push({ frameId: item.frameId, idx: item.idx, value, kind: "generated", label: item.label });
-          });
-          if (remFills.length) {
-            await injectPageScripts(tab.id, { applicationOnly: true });
-            const remByFrame = new Map();
-            for (const f of remFills) {
-              if (!remByFrame.has(f.frameId)) remByFrame.set(f.frameId, []);
-              remByFrame.get(f.frameId).push({ idx: f.idx, value: f.value, label: f.label || "" });
-            }
-            for (const [frameId, answersList] of remByFrame) {
-              const fillResults = await chrome.scripting.executeScript({
-                target: { tabId: tab.id, frameIds: [frameId] },
-                func: fillGeneratedAnswersInPage,
-                args: [answersList],
-              });
-              filledCount += fillResults.reduce((sum, r) => sum + (r.result ? r.result.count : 0), 0);
-            }
-            remainingGenerated = remFills.length;
-            generatedCount += remFills.length;
-            for (const f of remFills) finalFills.push(f);
-          }
+          console.info(
+            `[Auto Fill] skipping second GPT open for ${remCandidates.length} remaining question(s)`
+          );
         }
       } catch (err) {
         generationErrors.push(`Remaining fields: ${err && err.message ? err.message : err}`);
@@ -21083,6 +21184,7 @@ el("autofillBtn").addEventListener("click", async () => {
   } catch (err) {
     resultEl.textContent = `Auto Fill failed: ${err.message}`;
   } finally {
+    autofillRunInFlight = false;
     el("autofillBtn").disabled = false;
   }
 });
