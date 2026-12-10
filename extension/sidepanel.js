@@ -7093,8 +7093,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     return optionish;
   }
 
-  // Commit a combobox suggestion: pointer sequence + native click (some ATS only listen to
-  // one of them). Post-pick settles stay short so the next field starts quickly after a fill.
+  // Commit a combobox suggestion. Ashby Places remounts the option on pick — treat leaving
+  // the DOM as a success signal, and use mouseenter→click then ArrowDown+Enter (same shape
+  // as competing autofillers on jobs.ashbyhq.com; 20261210T064132Z highlight ≠ commit).
   async function commitComboboxOption(match, controlEl) {
     const clickEl = resolveOptionClickTarget(match);
     if (!clickEl) return false;
@@ -7122,28 +7123,78 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     // UKG Ultimate (apply-ukg-com-20261201T182254Z): typed "Poland" looked committed while
     // the Country option stayed aria-selected=false — must still click.
     if (want && already.some((p) => p === want) && !menuOpen) return true;
-    try {
-      if (clickEl.scrollIntoView) clickEl.scrollIntoView({ block: "nearest" });
-    } catch {
-      /* ignore */
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const optionStillMounted = () =>
+      Boolean(clickEl.isConnected && document.body && document.body.contains(clickEl));
+    const mouseOpts = { bubbles: true, cancelable: true, view: window, button: 0 };
+    // Click the option and up to 3 parents (Ashby often binds handlers on wrappers).
+    const clickTargets = [];
+    const pushTarget = (node) => {
+      if (node && node instanceof HTMLElement && !clickTargets.includes(node)) clickTargets.push(node);
+    };
+    pushTarget(clickEl);
+    let parent = clickEl.parentElement;
+    for (let i = 0; i < 3 && parent; i += 1) {
+      pushTarget(parent);
+      parent = parent.parentElement;
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    simulateClick(clickEl);
-    try {
-      clickEl.click();
-    } catch {
-      /* ignore */
+    pushTarget(match);
+    for (const target of clickTargets) {
+      try {
+        if (target.scrollIntoView) target.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      } catch {
+        /* ignore */
+      }
+      await sleep(80);
+      try {
+        target.dispatchEvent(new MouseEvent("mouseenter", mouseOpts));
+        target.dispatchEvent(new MouseEvent("mouseover", mouseOpts));
+      } catch {
+        /* ignore */
+      }
+      await sleep(50);
+      try {
+        target.dispatchEvent(new MouseEvent("mousedown", mouseOpts));
+        target.dispatchEvent(new MouseEvent("mouseup", mouseOpts));
+        target.click();
+      } catch {
+        /* ignore */
+      }
+      await sleep(200);
+      if (comboboxValueCommitted(comboEl(), desiredText)) return true;
+      // Ashby: successful pick unmounts the suggestion row.
+      if (!optionStillMounted()) {
+        await sleep(250);
+        if (comboboxValueCommitted(comboEl(), desiredText)) return true;
+        const live = String(
+          (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(comboEl()) : "") ||
+            (comboEl() && comboEl().value) ||
+            ""
+        ).trim();
+        if (live && /,/.test(live)) return true;
+      }
     }
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    if (comboboxValueCommitted(comboEl(), desiredText)) return true;
     if (await trustedClick(clickEl)) {
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await sleep(150);
     }
     if (comboboxValueCommitted(comboEl(), desiredText)) return true;
-    // Enter on the combobox (Ashby / many typeaheads commit via active descendant + Enter).
+    // ArrowDown then Enter — Ashby commits the active descendant this way more reliably
+    // than Enter alone when the row was only highlighted.
     const enterTarget = comboEl() || clickEl;
     try {
       if (enterTarget && enterTarget.focus) enterTarget.focus();
+      enterTarget.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowDown",
+          code: "ArrowDown",
+          keyCode: 40,
+          which: 40,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+        })
+      );
+      await sleep(150);
       for (const type of ["keydown", "keypress", "keyup"]) {
         enterTarget.dispatchEvent(
           new KeyboardEvent(type, {
@@ -7153,14 +7204,24 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
             which: 13,
             bubbles: true,
             cancelable: true,
+            composed: true,
           })
         );
       }
-      await new Promise((resolve) => setTimeout(resolve, 180));
+      await sleep(200);
     } catch {
       /* ignore */
     }
-    return comboboxValueCommitted(comboEl(), desiredText);
+    if (comboboxValueCommitted(comboEl(), desiredText)) return true;
+    if (!optionStillMounted()) {
+      const live = String(
+        (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(comboEl()) : "") ||
+          (comboEl() && comboEl().value) ||
+          ""
+      ).trim();
+      if (live && /,/.test(live)) return true;
+    }
+    return false;
   }
 
   // SAP SuccessFactors RCM paginated picklists (`rcmpaginatedselectinput` inside
@@ -8402,11 +8463,29 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     };
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const ashbyLoc = typeof isAshbyLocationField === "function" && isAshbyLocationField(element);
+    // Ashby: try city then country tokens until one Places pick commits (competing autofillers
+    // on ashbyhq do the same — Warsaw alone can yield only a highlight).
+    const locationSearchTerms = (() => {
+      if (!ashbyLoc) return [query];
+      const seen = new Set();
+      const out = [];
+      const add = (term) => {
+        const t = String(term || "").trim();
+        if (!t || t.length <= 2 || /^\d+$/i.test(t)) return;
+        const key = t.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        out.push(t);
+      };
+      add(query);
+      for (const part of desiredRaw.split(/[\s,/|_]+/)) add(part);
+      return out.slice(0, 4);
+    })();
 
     // Ashby autocomplete opens on typing, not on click — click/open/click again reopens an
     // empty menu after a good pick (20261210T062547Z: SUCCESS then value="" expanded=true).
     if (ashbyLoc) {
-      log("1 ashby focus (no open-click)");
+      log("1 ashby focus (no open-click)", { searchTerms: locationSearchTerms });
       try {
         element.focus();
       } catch {
@@ -8431,100 +8510,21 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       log("1c after open");
     }
 
-    log(`2 type "${query}" (keep focus, no blur)`);
-    setComboboxFilterText(element, "", { keepFocus: true });
-    await sleep(80);
-    setComboboxFilterText(element, query, { keepFocus: true });
-    log("3 waiting for search results");
-
-    let options = [];
-    let stable = 0;
-    let lastSig = "";
-    // Always read options even while the spinner is up — Bucharest often appears around
-    // poll#8 while `__loadingIndicator` is still visible (lokainc 20260813T130714Z success
-    // vs 20260813T133621Z: 12-poll cap aborted at poll#10 still-loading). Empty
-    // (non-loading) waits still abort quickly so misrouted selects don't burn 8s.
-    let emptyPolls = 0;
-    for (let poll = 0; poll < 50; poll++) {
-      await sleep(200);
-      const found = readOptions();
-      const loading = !found.length && menuLoading();
-      if (loading) {
-        if (poll % 5 === 0) log(`3 poll#${poll} still loading`);
-        stable = 0;
-        lastSig = "";
-        options = [];
-        emptyPolls = 0;
-        continue;
-      }
-      const sig = found.map((o) => (o.textContent || "").trim()).join("\0");
-      if (!found.length) {
-        emptyPolls += 1;
-        if (poll % 5 === 0) log(`3 poll#${poll} 0 options`);
-        stable = 0;
-        lastSig = "";
-        options = [];
-        if (emptyPolls >= 6) {
-          log(`3 abort - ${emptyPolls} empty polls`);
-          break;
-        }
-        continue;
-      }
-      if (sig === lastSig) {
-        stable += 1;
-        options = found;
-        if (stable >= 2) {
-          log(`3 poll#${poll} stable ${found.length} option(s)`, {
-            sample: found.slice(0, 5).map((o) => (o.textContent || "").replace(/\s+/g, " ").trim()),
-          });
-          break;
-        }
-      } else {
-        lastSig = sig;
-        stable = 1;
-        options = found;
-        log(`3 poll#${poll} saw ${found.length} option(s)`, {
-          sample: found.slice(0, 3).map((o) => (o.textContent || "").replace(/\s+/g, " ").trim()),
-        });
-      }
-    }
-
-    if (!options.length) {
-      log("FAILED - no options after wait; closing");
-      const esc = { key: "Escape", code: "Escape", bubbles: true, cancelable: true };
-      element.dispatchEvent(new KeyboardEvent("keydown", esc));
-      element.dispatchEvent(new KeyboardEvent("keyup", esc));
-      setComboboxFilterText(element, "", { keepFocus: false });
-      return false;
-    }
-
-    const q = query.toLowerCase();
-    const cityOnly = q.split(",")[0].trim();
-    const match =
-      options.find((o) => (o.textContent || "").trim().toLowerCase() === q) ||
-      options.find((o) => {
-        const t = (o.textContent || "").trim().toLowerCase();
-        return t.startsWith(cityOnly + ",") || t.startsWith(cityOnly + " ");
-      }) ||
-      options.find((o) => (o.textContent || "").toLowerCase().includes(cityOnly)) ||
-      options[0];
-    const pickText = (match.textContent || "").replace(/\s+/g, " ").trim();
-    log(`4 selecting "${pickText}"`);
-    await commitComboboxOption(match, controlEl || element);
-    await sleep(200);
     const readDisp = () =>
       String(reactSelectDisplayValue(element) || element.value || "")
         .replace(/\s+/g, " ")
         .trim();
     // Real Places commit looks like "Warsaw, Masovian…" — bare typed "Warsaw" is NOT a commit
     // (20261210T064132Z false SUCCESS with inputValue=Warsaw while menu still open).
-    const looksLikePlacePick = (text) => {
+    const looksLikePlacePick = (text, term, pickText) => {
       const t = String(text || "").trim();
       if (!t) return false;
       const low = t.toLowerCase();
-      if (low === query.toLowerCase() || low === cityOnly.toLowerCase()) return false;
-      if (locationPlacesDisplayMatches(t, pickText)) return true;
-      if (cityOnly && low.includes(cityOnly.toLowerCase()) && /,/.test(t) && t.length > cityOnly.length + 2) {
+      const termLow = String(term || "").toLowerCase();
+      const cityOnly = termLow.split(",")[0].trim();
+      if (low === termLow || low === cityOnly) return false;
+      if (pickText && locationPlacesDisplayMatches(t, pickText)) return true;
+      if (cityOnly && low.includes(cityOnly) && /,/.test(t) && t.length > cityOnly.length + 2) {
         return true;
       }
       return false;
@@ -8532,6 +8532,20 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     const pressEnterOnInput = async () => {
       try {
         element.focus();
+        if (ashbyLoc) {
+          element.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: "ArrowDown",
+              code: "ArrowDown",
+              keyCode: 40,
+              which: 40,
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+            })
+          );
+          await sleep(150);
+        }
         for (const type of ["keydown", "keypress", "keyup"]) {
           element.dispatchEvent(
             new KeyboardEvent(type, {
@@ -8541,6 +8555,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
               which: 13,
               bubbles: true,
               cancelable: true,
+              composed: true,
             })
           );
         }
@@ -8549,42 +8564,143 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       }
       await sleep(220);
     };
-    let afterPick = readDisp();
-    // Ashby: option row is often only highlighted — Enter on the input commits it.
-    if (!looksLikePlacePick(afterPick) && element.getAttribute("aria-expanded") === "true") {
-      log("4b Enter to commit highlighted option");
-      await pressEnterOnInput();
-      afterPick = readDisp();
-    }
-    if (!looksLikePlacePick(afterPick) && element.getAttribute("aria-expanded") === "true") {
-      simulateClick(match);
-      await sleep(100);
-      await pressEnterOnInput();
-      afterPick = readDisp();
-    }
-    if (looksLikePlacePick(afterPick)) {
-      try {
-        element.blur();
-      } catch {
-        /* ignore */
+
+    let ok = false;
+    let lastDisplay = "";
+    let lastInputVal = "";
+    let lastStillOpen = false;
+
+    for (const term of locationSearchTerms) {
+      query = term;
+      log(`2 type "${term}" (keep focus, no blur)`);
+      setComboboxFilterText(element, "", { keepFocus: true });
+      await sleep(ashbyLoc ? 40 : 80);
+      setComboboxFilterText(element, term, { keepFocus: true });
+      log("3 waiting for search results");
+
+      let options = [];
+      let stable = 0;
+      let lastSig = "";
+      // Always read options even while the spinner is up — Bucharest often appears around
+      // poll#8 while `__loadingIndicator` is still visible (lokainc 20260813T130714Z success
+      // vs 20260813T133621Z: 12-poll cap aborted at poll#10 still-loading). Empty
+      // (non-loading) waits still abort quickly so misrouted selects don't burn 8s.
+      let emptyPolls = 0;
+      const pollLimit = ashbyLoc ? 30 : 50;
+      const pollMs = ashbyLoc ? 120 : 200;
+      for (let poll = 0; poll < pollLimit; poll++) {
+        await sleep(pollMs);
+        const found = readOptions();
+        const loading = !found.length && menuLoading();
+        if (loading) {
+          if (poll % 5 === 0) log(`3 poll#${poll} still loading`);
+          stable = 0;
+          lastSig = "";
+          options = [];
+          emptyPolls = 0;
+          continue;
+        }
+        const sig = found.map((o) => (o.textContent || "").trim()).join("\0");
+        if (!found.length) {
+          emptyPolls += 1;
+          if (poll % 5 === 0) log(`3 poll#${poll} 0 options`);
+          stable = 0;
+          lastSig = "";
+          options = [];
+          if (emptyPolls >= (ashbyLoc ? 8 : 6)) {
+            log(`3 abort term - ${emptyPolls} empty polls`);
+            break;
+          }
+          continue;
+        }
+        if (sig === lastSig) {
+          stable += 1;
+          options = found;
+          if (stable >= 2) {
+            log(`3 poll#${poll} stable ${found.length} option(s)`, {
+              sample: found.slice(0, 5).map((o) => (o.textContent || "").replace(/\s+/g, " ").trim()),
+            });
+            break;
+          }
+        } else {
+          lastSig = sig;
+          stable = 1;
+          options = found;
+          log(`3 poll#${poll} saw ${found.length} option(s)`, {
+            sample: found.slice(0, 3).map((o) => (o.textContent || "").replace(/\s+/g, " ").trim()),
+          });
+        }
       }
-      await sleep(ashbyLoc ? 550 : 180);
+
+      if (!options.length) {
+        log(`3 no options for term "${term}" — trying next`);
+        continue;
+      }
+
+      const q = term.toLowerCase();
+      const cityOnly = q.split(",")[0].trim();
+      const match =
+        options.find((o) => (o.textContent || "").trim().toLowerCase() === q) ||
+        options.find((o) => {
+          const t = (o.textContent || "").trim().toLowerCase();
+          return t.startsWith(cityOnly + ",") || t.startsWith(cityOnly + " ");
+        }) ||
+        options.find((o) => (o.textContent || "").toLowerCase().includes(cityOnly)) ||
+        options[0];
+      const pickText = (match.textContent || "").replace(/\s+/g, " ").trim();
+      log(`4 selecting "${pickText}"`);
+      const optionRef = match;
+      await commitComboboxOption(match, controlEl || element);
+      await sleep(200);
+      let afterPick = readDisp();
+      // Ashby: option row is often only highlighted — ArrowDown+Enter on the input commits it.
+      if (!looksLikePlacePick(afterPick, term, pickText) && element.getAttribute("aria-expanded") === "true") {
+        log("4b ArrowDown+Enter to commit highlighted option");
+        await pressEnterOnInput();
+        afterPick = readDisp();
+      }
+      if (!looksLikePlacePick(afterPick, term, pickText) && element.getAttribute("aria-expanded") === "true") {
+        if (optionRef.isConnected) simulateClick(optionRef);
+        await sleep(100);
+        await pressEnterOnInput();
+        afterPick = readDisp();
+      }
+      // Option unmounted after a real Ashby Places pick even if display lags briefly.
+      if (!looksLikePlacePick(afterPick, term, pickText) && !optionRef.isConnected) {
+        await sleep(250);
+        afterPick = readDisp();
+      }
+      if (looksLikePlacePick(afterPick, term, pickText)) {
+        try {
+          element.blur();
+        } catch {
+          /* ignore */
+        }
+        await sleep(ashbyLoc ? 550 : 180);
+      }
+      await sleep(120);
+      lastStillOpen = element.getAttribute("aria-expanded") === "true";
+      lastDisplay = reactSelectDisplayValue(element);
+      lastInputVal = String(element.value || "").trim();
+      ok =
+        looksLikePlacePick(lastDisplay, term, pickText) ||
+        looksLikePlacePick(lastInputVal, term, pickText) ||
+        (!lastStillOpen &&
+          (comboboxValueCommitted(element, pickText) ||
+            (Boolean(lastInputVal) && /,/.test(lastInputVal) && lastInputVal.toLowerCase().includes(cityOnly))));
+      log(
+        ok
+          ? `5 SUCCESS term="${term}" display="${lastDisplay || lastInputVal}"`
+          : `5 FAILED term="${term}" display="${lastDisplay}" input="${lastInputVal}" expanded=${lastStillOpen}`
+      );
+      if (ok) break;
     }
-    await sleep(120);
-    const stillOpen = element.getAttribute("aria-expanded") === "true";
-    const display = reactSelectDisplayValue(element);
-    const inputVal = String(element.value || "").trim();
-    const ok =
-      looksLikePlacePick(display) ||
-      looksLikePlacePick(inputVal) ||
-      (!stillOpen &&
-        (comboboxValueCommitted(element, pickText) ||
-          (Boolean(inputVal) && /,/.test(inputVal) && inputVal.toLowerCase().includes(cityOnly))));
-    log(
-      ok
-        ? `5 SUCCESS display="${display || inputVal}"`
-        : `5 FAILED verify display="${display}" input="${inputVal}" expanded=${stillOpen}`
-    );
+
+    if (!ok && !locationSearchTerms.length) {
+      log("FAILED - empty search terms");
+    } else if (!ok) {
+      log("FAILED - no Places commit after search terms", { searchTerms: locationSearchTerms });
+    }
     if (ok) {
       try {
         element.setAttribute("data-af-places-committed", "1");
@@ -10140,6 +10256,23 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       (typeof isAshbyLocationField === "function" && isAshbyLocationField(element)) ||
       (typeof isLocationTypeaheadInput === "function" && isLocationTypeaheadInput(element));
     if (!isLoc) return false;
+    const want = String(desiredText || "").trim();
+    const city = want.split(",")[0].trim();
+    // Ashby also stores the committed place on a sibling hidden input inside the field entry.
+    let hiddenLive = "";
+    try {
+      const entry =
+        (element.closest &&
+          (element.closest("[data-field-path]") ||
+            element.closest(".ashby-application-form-field-entry"))) ||
+        null;
+      const hidden = entry && entry.querySelector && entry.querySelector('input[type="hidden"]');
+      hiddenLive = String((hidden && hidden.value) || "")
+        .replace(/\s+/g, " ")
+        .trim();
+    } catch {
+      /* ignore */
+    }
     const live = String(
       (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(element) : "") ||
         element.value ||
@@ -10147,13 +10280,19 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     )
       .replace(/\s+/g, " ")
       .trim();
-    if (!live || isGenericSelectPlaceholder(live)) return false;
+    const candidate = /,/.test(live) && live.length >= 5 ? live : hiddenLive;
+    if (!candidate || isGenericSelectPlaceholder(candidate)) return false;
     // Menu still open + bare city filter is NOT filled (20261210T064132Z).
-    if (element.getAttribute && element.getAttribute("aria-expanded") === "true" && !/,/.test(live)) {
+    if (
+      element.getAttribute &&
+      element.getAttribute("aria-expanded") === "true" &&
+      !/,/.test(live) &&
+      !/,/.test(hiddenLive)
+    ) {
       return false;
     }
     // Require a place-shaped value (comma) — bare "Warsaw" is typed filter, not a commit.
-    if (!/,/.test(live) || live.length < 5) {
+    if (!/,/.test(candidate) || candidate.length < 5) {
       if (element.getAttribute && element.getAttribute("data-af-places-committed") === "1") {
         try {
           element.removeAttribute("data-af-places-committed");
@@ -10163,10 +10302,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       }
       return false;
     }
-    const want = String(desiredText || "").trim();
-    const city = want.split(",")[0].trim();
     if (want && typeof locationPlacesDisplayMatches === "function") {
-      if (locationPlacesDisplayMatches(live, want) || (city && locationPlacesDisplayMatches(live, city))) {
+      if (
+        locationPlacesDisplayMatches(candidate, want) ||
+        (city && locationPlacesDisplayMatches(candidate, city))
+      ) {
         return true;
       }
     }
@@ -14466,27 +14606,74 @@ async function fillGeneratedAnswersInPage(answers) {
       .split(/,\s*/)
       .filter(Boolean);
     if (want && already.some((p) => p === want) && !menuOpen) return true;
-    try {
-      if (clickEl.scrollIntoView) clickEl.scrollIntoView({ block: "nearest" });
-    } catch {
-      /* ignore */
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const optionStillMounted = () =>
+      Boolean(clickEl.isConnected && document.body && document.body.contains(clickEl));
+    const mouseOpts = { bubbles: true, cancelable: true, view: window, button: 0 };
+    const clickTargets = [];
+    const pushTarget = (node) => {
+      if (node && node instanceof HTMLElement && !clickTargets.includes(node)) clickTargets.push(node);
+    };
+    pushTarget(clickEl);
+    let parent = clickEl.parentElement;
+    for (let i = 0; i < 3 && parent; i += 1) {
+      pushTarget(parent);
+      parent = parent.parentElement;
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    simulateClick(clickEl);
-    try {
-      clickEl.click();
-    } catch {
-      /* ignore */
+    pushTarget(match);
+    for (const target of clickTargets) {
+      try {
+        if (target.scrollIntoView) target.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      } catch {
+        /* ignore */
+      }
+      await sleep(80);
+      try {
+        target.dispatchEvent(new MouseEvent("mouseenter", mouseOpts));
+        target.dispatchEvent(new MouseEvent("mouseover", mouseOpts));
+      } catch {
+        /* ignore */
+      }
+      await sleep(50);
+      try {
+        target.dispatchEvent(new MouseEvent("mousedown", mouseOpts));
+        target.dispatchEvent(new MouseEvent("mouseup", mouseOpts));
+        target.click();
+      } catch {
+        /* ignore */
+      }
+      await sleep(200);
+      if (comboboxValueCommitted(comboEl(), desiredText)) return true;
+      if (!optionStillMounted()) {
+        await sleep(250);
+        if (comboboxValueCommitted(comboEl(), desiredText)) return true;
+        const live = String(
+          (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(comboEl()) : "") ||
+            (comboEl() && comboEl().value) ||
+            ""
+        ).trim();
+        if (live && /,/.test(live)) return true;
+      }
     }
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    if (comboboxValueCommitted(comboEl(), desiredText)) return true;
     if (await trustedClick(clickEl)) {
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await sleep(150);
     }
     if (comboboxValueCommitted(comboEl(), desiredText)) return true;
     const enterTarget = comboEl() || clickEl;
     try {
       if (enterTarget && enterTarget.focus) enterTarget.focus();
+      enterTarget.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "ArrowDown",
+          code: "ArrowDown",
+          keyCode: 40,
+          which: 40,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+        })
+      );
+      await sleep(150);
       for (const type of ["keydown", "keypress", "keyup"]) {
         enterTarget.dispatchEvent(
           new KeyboardEvent(type, {
@@ -14496,14 +14683,24 @@ async function fillGeneratedAnswersInPage(answers) {
             which: 13,
             bubbles: true,
             cancelable: true,
+            composed: true,
           })
         );
       }
-      await new Promise((resolve) => setTimeout(resolve, 180));
+      await sleep(200);
     } catch {
       /* ignore */
     }
-    return comboboxValueCommitted(comboEl(), desiredText);
+    if (comboboxValueCommitted(comboEl(), desiredText)) return true;
+    if (!optionStillMounted()) {
+      const live = String(
+        (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(comboEl()) : "") ||
+          (comboEl() && comboEl().value) ||
+          ""
+      ).trim();
+      if (live && /,/.test(live)) return true;
+    }
+    return false;
   }
 
   // SAP SuccessFactors RCM paginated picklists (`rcmpaginatedselectinput` inside
@@ -15442,11 +15639,29 @@ async function fillGeneratedAnswersInPage(answers) {
     };
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const ashbyLoc = typeof isAshbyLocationField === "function" && isAshbyLocationField(element);
+    // Ashby: try city then country tokens until one Places pick commits (competing autofillers
+    // on ashbyhq do the same — Warsaw alone can yield only a highlight).
+    const locationSearchTerms = (() => {
+      if (!ashbyLoc) return [query];
+      const seen = new Set();
+      const out = [];
+      const add = (term) => {
+        const t = String(term || "").trim();
+        if (!t || t.length <= 2 || /^\d+$/i.test(t)) return;
+        const key = t.toLowerCase();
+        if (seen.has(key)) return;
+        seen.add(key);
+        out.push(t);
+      };
+      add(query);
+      for (const part of desiredRaw.split(/[\s,/|_]+/)) add(part);
+      return out.slice(0, 4);
+    })();
 
     // Ashby autocomplete opens on typing, not on click — click/open/click again reopens an
     // empty menu after a good pick (20261210T062547Z: SUCCESS then value="" expanded=true).
     if (ashbyLoc) {
-      log("1 ashby focus (no open-click)");
+      log("1 ashby focus (no open-click)", { searchTerms: locationSearchTerms });
       try {
         element.focus();
       } catch {
@@ -15471,100 +15686,21 @@ async function fillGeneratedAnswersInPage(answers) {
       log("1c after open");
     }
 
-    log(`2 type "${query}" (keep focus, no blur)`);
-    setComboboxFilterText(element, "", { keepFocus: true });
-    await sleep(80);
-    setComboboxFilterText(element, query, { keepFocus: true });
-    log("3 waiting for search results");
-
-    let options = [];
-    let stable = 0;
-    let lastSig = "";
-    // Always read options even while the spinner is up — Bucharest often appears around
-    // poll#8 while `__loadingIndicator` is still visible (lokainc 20260813T130714Z success
-    // vs 20260813T133621Z: 12-poll cap aborted at poll#10 still-loading). Empty
-    // (non-loading) waits still abort quickly so misrouted selects don't burn 8s.
-    let emptyPolls = 0;
-    for (let poll = 0; poll < 50; poll++) {
-      await sleep(200);
-      const found = readOptions();
-      const loading = !found.length && menuLoading();
-      if (loading) {
-        if (poll % 5 === 0) log(`3 poll#${poll} still loading`);
-        stable = 0;
-        lastSig = "";
-        options = [];
-        emptyPolls = 0;
-        continue;
-      }
-      const sig = found.map((o) => (o.textContent || "").trim()).join("\0");
-      if (!found.length) {
-        emptyPolls += 1;
-        if (poll % 5 === 0) log(`3 poll#${poll} 0 options`);
-        stable = 0;
-        lastSig = "";
-        options = [];
-        if (emptyPolls >= 6) {
-          log(`3 abort - ${emptyPolls} empty polls`);
-          break;
-        }
-        continue;
-      }
-      if (sig === lastSig) {
-        stable += 1;
-        options = found;
-        if (stable >= 2) {
-          log(`3 poll#${poll} stable ${found.length} option(s)`, {
-            sample: found.slice(0, 5).map((o) => (o.textContent || "").replace(/\s+/g, " ").trim()),
-          });
-          break;
-        }
-      } else {
-        lastSig = sig;
-        stable = 1;
-        options = found;
-        log(`3 poll#${poll} saw ${found.length} option(s)`, {
-          sample: found.slice(0, 3).map((o) => (o.textContent || "").replace(/\s+/g, " ").trim()),
-        });
-      }
-    }
-
-    if (!options.length) {
-      log("FAILED - no options after wait; closing");
-      const esc = { key: "Escape", code: "Escape", bubbles: true, cancelable: true };
-      element.dispatchEvent(new KeyboardEvent("keydown", esc));
-      element.dispatchEvent(new KeyboardEvent("keyup", esc));
-      setComboboxFilterText(element, "", { keepFocus: false });
-      return false;
-    }
-
-    const q = query.toLowerCase();
-    const cityOnly = q.split(",")[0].trim();
-    const match =
-      options.find((o) => (o.textContent || "").trim().toLowerCase() === q) ||
-      options.find((o) => {
-        const t = (o.textContent || "").trim().toLowerCase();
-        return t.startsWith(cityOnly + ",") || t.startsWith(cityOnly + " ");
-      }) ||
-      options.find((o) => (o.textContent || "").toLowerCase().includes(cityOnly)) ||
-      options[0];
-    const pickText = (match.textContent || "").replace(/\s+/g, " ").trim();
-    log(`4 selecting "${pickText}"`);
-    await commitComboboxOption(match, controlEl || element);
-    await sleep(200);
     const readDisp = () =>
       String(reactSelectDisplayValue(element) || element.value || "")
         .replace(/\s+/g, " ")
         .trim();
     // Real Places commit looks like "Warsaw, Masovian…" — bare typed "Warsaw" is NOT a commit
     // (20261210T064132Z false SUCCESS with inputValue=Warsaw while menu still open).
-    const looksLikePlacePick = (text) => {
+    const looksLikePlacePick = (text, term, pickText) => {
       const t = String(text || "").trim();
       if (!t) return false;
       const low = t.toLowerCase();
-      if (low === query.toLowerCase() || low === cityOnly.toLowerCase()) return false;
-      if (locationPlacesDisplayMatches(t, pickText)) return true;
-      if (cityOnly && low.includes(cityOnly.toLowerCase()) && /,/.test(t) && t.length > cityOnly.length + 2) {
+      const termLow = String(term || "").toLowerCase();
+      const cityOnly = termLow.split(",")[0].trim();
+      if (low === termLow || low === cityOnly) return false;
+      if (pickText && locationPlacesDisplayMatches(t, pickText)) return true;
+      if (cityOnly && low.includes(cityOnly) && /,/.test(t) && t.length > cityOnly.length + 2) {
         return true;
       }
       return false;
@@ -15572,6 +15708,20 @@ async function fillGeneratedAnswersInPage(answers) {
     const pressEnterOnInput = async () => {
       try {
         element.focus();
+        if (ashbyLoc) {
+          element.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: "ArrowDown",
+              code: "ArrowDown",
+              keyCode: 40,
+              which: 40,
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+            })
+          );
+          await sleep(150);
+        }
         for (const type of ["keydown", "keypress", "keyup"]) {
           element.dispatchEvent(
             new KeyboardEvent(type, {
@@ -15581,6 +15731,7 @@ async function fillGeneratedAnswersInPage(answers) {
               which: 13,
               bubbles: true,
               cancelable: true,
+              composed: true,
             })
           );
         }
@@ -15589,42 +15740,143 @@ async function fillGeneratedAnswersInPage(answers) {
       }
       await sleep(220);
     };
-    let afterPick = readDisp();
-    // Ashby: option row is often only highlighted — Enter on the input commits it.
-    if (!looksLikePlacePick(afterPick) && element.getAttribute("aria-expanded") === "true") {
-      log("4b Enter to commit highlighted option");
-      await pressEnterOnInput();
-      afterPick = readDisp();
-    }
-    if (!looksLikePlacePick(afterPick) && element.getAttribute("aria-expanded") === "true") {
-      simulateClick(match);
-      await sleep(100);
-      await pressEnterOnInput();
-      afterPick = readDisp();
-    }
-    if (looksLikePlacePick(afterPick)) {
-      try {
-        element.blur();
-      } catch {
-        /* ignore */
+
+    let ok = false;
+    let lastDisplay = "";
+    let lastInputVal = "";
+    let lastStillOpen = false;
+
+    for (const term of locationSearchTerms) {
+      query = term;
+      log(`2 type "${term}" (keep focus, no blur)`);
+      setComboboxFilterText(element, "", { keepFocus: true });
+      await sleep(ashbyLoc ? 40 : 80);
+      setComboboxFilterText(element, term, { keepFocus: true });
+      log("3 waiting for search results");
+
+      let options = [];
+      let stable = 0;
+      let lastSig = "";
+      // Always read options even while the spinner is up — Bucharest often appears around
+      // poll#8 while `__loadingIndicator` is still visible (lokainc 20260813T130714Z success
+      // vs 20260813T133621Z: 12-poll cap aborted at poll#10 still-loading). Empty
+      // (non-loading) waits still abort quickly so misrouted selects don't burn 8s.
+      let emptyPolls = 0;
+      const pollLimit = ashbyLoc ? 30 : 50;
+      const pollMs = ashbyLoc ? 120 : 200;
+      for (let poll = 0; poll < pollLimit; poll++) {
+        await sleep(pollMs);
+        const found = readOptions();
+        const loading = !found.length && menuLoading();
+        if (loading) {
+          if (poll % 5 === 0) log(`3 poll#${poll} still loading`);
+          stable = 0;
+          lastSig = "";
+          options = [];
+          emptyPolls = 0;
+          continue;
+        }
+        const sig = found.map((o) => (o.textContent || "").trim()).join("\0");
+        if (!found.length) {
+          emptyPolls += 1;
+          if (poll % 5 === 0) log(`3 poll#${poll} 0 options`);
+          stable = 0;
+          lastSig = "";
+          options = [];
+          if (emptyPolls >= (ashbyLoc ? 8 : 6)) {
+            log(`3 abort term - ${emptyPolls} empty polls`);
+            break;
+          }
+          continue;
+        }
+        if (sig === lastSig) {
+          stable += 1;
+          options = found;
+          if (stable >= 2) {
+            log(`3 poll#${poll} stable ${found.length} option(s)`, {
+              sample: found.slice(0, 5).map((o) => (o.textContent || "").replace(/\s+/g, " ").trim()),
+            });
+            break;
+          }
+        } else {
+          lastSig = sig;
+          stable = 1;
+          options = found;
+          log(`3 poll#${poll} saw ${found.length} option(s)`, {
+            sample: found.slice(0, 3).map((o) => (o.textContent || "").replace(/\s+/g, " ").trim()),
+          });
+        }
       }
-      await sleep(ashbyLoc ? 550 : 180);
+
+      if (!options.length) {
+        log(`3 no options for term "${term}" — trying next`);
+        continue;
+      }
+
+      const q = term.toLowerCase();
+      const cityOnly = q.split(",")[0].trim();
+      const match =
+        options.find((o) => (o.textContent || "").trim().toLowerCase() === q) ||
+        options.find((o) => {
+          const t = (o.textContent || "").trim().toLowerCase();
+          return t.startsWith(cityOnly + ",") || t.startsWith(cityOnly + " ");
+        }) ||
+        options.find((o) => (o.textContent || "").toLowerCase().includes(cityOnly)) ||
+        options[0];
+      const pickText = (match.textContent || "").replace(/\s+/g, " ").trim();
+      log(`4 selecting "${pickText}"`);
+      const optionRef = match;
+      await commitComboboxOption(match, controlEl || element);
+      await sleep(200);
+      let afterPick = readDisp();
+      // Ashby: option row is often only highlighted — ArrowDown+Enter on the input commits it.
+      if (!looksLikePlacePick(afterPick, term, pickText) && element.getAttribute("aria-expanded") === "true") {
+        log("4b ArrowDown+Enter to commit highlighted option");
+        await pressEnterOnInput();
+        afterPick = readDisp();
+      }
+      if (!looksLikePlacePick(afterPick, term, pickText) && element.getAttribute("aria-expanded") === "true") {
+        if (optionRef.isConnected) simulateClick(optionRef);
+        await sleep(100);
+        await pressEnterOnInput();
+        afterPick = readDisp();
+      }
+      // Option unmounted after a real Ashby Places pick even if display lags briefly.
+      if (!looksLikePlacePick(afterPick, term, pickText) && !optionRef.isConnected) {
+        await sleep(250);
+        afterPick = readDisp();
+      }
+      if (looksLikePlacePick(afterPick, term, pickText)) {
+        try {
+          element.blur();
+        } catch {
+          /* ignore */
+        }
+        await sleep(ashbyLoc ? 550 : 180);
+      }
+      await sleep(120);
+      lastStillOpen = element.getAttribute("aria-expanded") === "true";
+      lastDisplay = reactSelectDisplayValue(element);
+      lastInputVal = String(element.value || "").trim();
+      ok =
+        looksLikePlacePick(lastDisplay, term, pickText) ||
+        looksLikePlacePick(lastInputVal, term, pickText) ||
+        (!lastStillOpen &&
+          (comboboxValueCommitted(element, pickText) ||
+            (Boolean(lastInputVal) && /,/.test(lastInputVal) && lastInputVal.toLowerCase().includes(cityOnly))));
+      log(
+        ok
+          ? `5 SUCCESS term="${term}" display="${lastDisplay || lastInputVal}"`
+          : `5 FAILED term="${term}" display="${lastDisplay}" input="${lastInputVal}" expanded=${lastStillOpen}`
+      );
+      if (ok) break;
     }
-    await sleep(120);
-    const stillOpen = element.getAttribute("aria-expanded") === "true";
-    const display = reactSelectDisplayValue(element);
-    const inputVal = String(element.value || "").trim();
-    const ok =
-      looksLikePlacePick(display) ||
-      looksLikePlacePick(inputVal) ||
-      (!stillOpen &&
-        (comboboxValueCommitted(element, pickText) ||
-          (Boolean(inputVal) && /,/.test(inputVal) && inputVal.toLowerCase().includes(cityOnly))));
-    log(
-      ok
-        ? `5 SUCCESS display="${display || inputVal}"`
-        : `5 FAILED verify display="${display}" input="${inputVal}" expanded=${stillOpen}`
-    );
+
+    if (!ok && !locationSearchTerms.length) {
+      log("FAILED - empty search terms");
+    } else if (!ok) {
+      log("FAILED - no Places commit after search terms", { searchTerms: locationSearchTerms });
+    }
     if (ok) {
       try {
         element.setAttribute("data-af-places-committed", "1");
@@ -15727,6 +15979,23 @@ async function fillGeneratedAnswersInPage(answers) {
       (typeof isAshbyLocationField === "function" && isAshbyLocationField(element)) ||
       (typeof isLocationTypeaheadInput === "function" && isLocationTypeaheadInput(element));
     if (!isLoc) return false;
+    const want = String(desiredText || "").trim();
+    const city = want.split(",")[0].trim();
+    // Ashby also stores the committed place on a sibling hidden input inside the field entry.
+    let hiddenLive = "";
+    try {
+      const entry =
+        (element.closest &&
+          (element.closest("[data-field-path]") ||
+            element.closest(".ashby-application-form-field-entry"))) ||
+        null;
+      const hidden = entry && entry.querySelector && entry.querySelector('input[type="hidden"]');
+      hiddenLive = String((hidden && hidden.value) || "")
+        .replace(/\s+/g, " ")
+        .trim();
+    } catch {
+      /* ignore */
+    }
     const live = String(
       (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(element) : "") ||
         element.value ||
@@ -15734,11 +16003,19 @@ async function fillGeneratedAnswersInPage(answers) {
     )
       .replace(/\s+/g, " ")
       .trim();
-    if (!live || isGenericSelectPlaceholder(live)) return false;
-    if (element.getAttribute && element.getAttribute("aria-expanded") === "true" && !/,/.test(live)) {
+    const candidate = /,/.test(live) && live.length >= 5 ? live : hiddenLive;
+    if (!candidate || isGenericSelectPlaceholder(candidate)) return false;
+    // Menu still open + bare city filter is NOT filled (20261210T064132Z).
+    if (
+      element.getAttribute &&
+      element.getAttribute("aria-expanded") === "true" &&
+      !/,/.test(live) &&
+      !/,/.test(hiddenLive)
+    ) {
       return false;
     }
-    if (!/,/.test(live) || live.length < 5) {
+    // Require a place-shaped value (comma) — bare "Warsaw" is typed filter, not a commit.
+    if (!/,/.test(candidate) || candidate.length < 5) {
       if (element.getAttribute && element.getAttribute("data-af-places-committed") === "1") {
         try {
           element.removeAttribute("data-af-places-committed");
@@ -15748,10 +16025,11 @@ async function fillGeneratedAnswersInPage(answers) {
       }
       return false;
     }
-    const want = String(desiredText || "").trim();
-    const city = want.split(",")[0].trim();
     if (want && typeof locationPlacesDisplayMatches === "function") {
-      if (locationPlacesDisplayMatches(live, want) || (city && locationPlacesDisplayMatches(live, city))) {
+      if (
+        locationPlacesDisplayMatches(candidate, want) ||
+        (city && locationPlacesDisplayMatches(candidate, city))
+      ) {
         return true;
       }
     }
