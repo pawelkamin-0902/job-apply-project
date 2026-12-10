@@ -6767,10 +6767,83 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     return false;
   }
 
+  // Manatal/select2 (and plain <select multiple>): keep the hidden <select> and the chip UI
+  // in sync. A bare change event is often not enough once select2 has replaced the control
+  // (www-careers-page-com-20261210T172905Z tech stack showed only one chip after GPT "Python").
+  function syncNativeSelectUi(select) {
+    if (!select) return;
+    try {
+      const $ = window.jQuery || window.$;
+      if ($ && $.fn && $(select).length) {
+        const vals = [...select.options].filter((o) => o.selected).map((o) => o.value);
+        if (select.multiple) $(select).val(vals).trigger("change");
+        else $(select).val(vals[0] != null ? vals[0] : null).trigger("change");
+        return;
+      }
+    } catch {
+      /* fall through */
+    }
+    select.dispatchEvent(new Event("input", { bubbles: true }));
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  // Multi-select fields where the applicant should tick MANY options from the list
+  // (tech stack / skills / spoken languages) — not a single GPT pick.
+  function isMultiSelectManyField(label) {
+    return /tech\s*stack|technologies|frameworks|\btools\b|skills?(?!\s*level)|what (technologies|tools|skills)|languages?\s+do\s+you\s+speak|second languages|which languages|languages you (speak|know)/i.test(
+      String(label || "")
+    );
+  }
+
   function setSelectValue(select, value) {
-    let desired = String(value).trim();
     const options = [...select.options];
     const optionTexts = options.map((o) => cleanedText(o)).filter((t) => t && !isGenericSelectPlaceholder(t));
+    // Multi-select: accept an array or "Java, Python, React" and select EVERY match
+    // (www-careers-page-com-20261210T172905Z — GPT returned only "Python").
+    const desiredParts = Array.isArray(value)
+      ? value.map((v) => String(v || "").trim()).filter(Boolean)
+      : select.multiple && /[,;|]/.test(String(value || ""))
+        ? String(value)
+            .split(/[,;|]/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [String(value || "").trim()].filter(Boolean);
+    if (select.multiple && desiredParts.length) {
+      const matched = new Set();
+      for (let desired of desiredParts) {
+        if (
+          optionTexts.some((t) => /\bA1\b/i.test(t) || /\bC1\b/i.test(t)) &&
+          /fluent|native|proficient|advanced|c1|c2|mastery/i.test(desired.toLowerCase())
+        ) {
+          const cefr =
+            optionTexts.find((t) => /\bC2\b/i.test(t) && /mastery|proficient/i.test(t)) ||
+            optionTexts.find((t) => /\bC1\b/i.test(t)) ||
+            optionTexts.find((t) => /advanced/i.test(t)) ||
+            optionTexts.find((t) => /upper intermediate/i.test(t));
+          if (cefr) desired = cefr;
+        }
+        const target = desired.toLowerCase();
+        let hits = options.filter((o) => cleanedText(o).toLowerCase() === target);
+        if (!hits.length) {
+          hits = options.filter((o) => {
+            const t = cleanedText(o).toLowerCase();
+            if (t === target) return true;
+            // Avoid "C" matching every option that contains the letter c.
+            if (target.length <= 2) return false;
+            return t.startsWith(target + " ") || t.startsWith(target + ".") || t.includes(target);
+          });
+        }
+        for (const h of hits) matched.add(h);
+      }
+      if (!matched.size) return false;
+      options.forEach((o) => {
+        o.selected = matched.has(o);
+      });
+      syncNativeSelectUi(select);
+      return true;
+    }
+
+    let desired = String(value || "").trim();
     // QA bank often stores plain "Fluent"/"Advanced" while Personio/Ashby use CEFR labels
     // ("C1 - Advanced", "B2 - Upper Intermediate", …) — map common synonyms before matching.
     if (
@@ -6820,10 +6893,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     } else {
       select.value = matches[0].value;
     }
-    // select2 (and similar) listen for the underlying <select>'s native change event to
-    // resync their fake UI — no extra library-specific call needed beyond this.
-    select.dispatchEvent(new Event("input", { bubbles: true }));
-    select.dispatchEvent(new Event("change", { bubbles: true }));
+    syncNativeSelectUi(select);
     return true;
   }
 
@@ -13995,6 +14065,8 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     }
 
     // Required native <select>: one real option → pick it; several → stamp for AI option-pick.
+    // <select multiple> tech stack / languages: match the OPTIONS array to profile skills and
+    // select MANY chips (www-careers-page-com-20261210T172905Z — GPT returned only "Python").
     if (tag === "select" && isRequiredField(element, host)) {
       const optionLabels = [...element.options]
         .map((o) => cleanedText(o).trim())
@@ -14002,6 +14074,27 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       if (optionLabels.length === 1 && (await fillSingle(element, optionLabels[0]))) {
         filled.push({ label, value: optionLabels[0], source: "only-option" });
         continue;
+      }
+      if (element.multiple && optionLabels.length > 1 && isMultiSelectManyField(label)) {
+        let picks = pickCheckboxOptionsFromProfile(optionLabels);
+        // Huge lists (1000+ tech options): keep exact/token hits so we don't select hundreds.
+        if (picks.length > 40) {
+          const skillCtx = profileSkillTokens();
+          const exact = optionLabels.filter((lab) =>
+            skillCtx.tokens.some((sk) => String(lab).toLowerCase() === String(sk).toLowerCase())
+          );
+          if (exact.length) picks = exact;
+          else picks = picks.slice(0, 40);
+        }
+        if (picks.length && setSelectValue(element, picks)) {
+          console.info(
+            `[Auto Fill][multi-select] "${label}" -> ${picks.length} option(s): ${picks.slice(0, 12).join(", ")}${
+              picks.length > 12 ? "…" : ""
+            }`
+          );
+          filled.push({ label, value: picks.join(", "), source: "profile" });
+          continue;
+        }
       }
       if (optionLabels.length > 1) {
         const idx = stampIdx(element, label);
@@ -14012,6 +14105,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           canGenerate: false,
           options: optionLabels,
           maxLength: typeof fieldMaxLength === "function" ? fieldMaxLength(element) : null,
+          multi: Boolean(element.multiple),
         });
         continue;
       }
@@ -14967,10 +15061,68 @@ async function fillGeneratedAnswersInPage(answers) {
     }
   }
 
+  function syncNativeSelectUi(select) {
+    if (!select) return;
+    try {
+      const $ = window.jQuery || window.$;
+      if ($ && $.fn && $(select).length) {
+        const vals = [...select.options].filter((o) => o.selected).map((o) => o.value);
+        if (select.multiple) $(select).val(vals).trigger("change");
+        else $(select).val(vals[0] != null ? vals[0] : null).trigger("change");
+        return;
+      }
+    } catch {
+      /* fall through */
+    }
+    select.dispatchEvent(new Event("input", { bubbles: true }));
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
   function setSelectValue(select, value) {
-    let desired = String(value).trim();
     const options = [...select.options];
     const optionTexts = options.map((o) => (o.textContent || "").trim()).filter((t) => t && !/please select/i.test(t));
+    const desiredParts = Array.isArray(value)
+      ? value.map((v) => String(v || "").trim()).filter(Boolean)
+      : select.multiple && /[,;|]/.test(String(value || ""))
+        ? String(value)
+            .split(/[,;|]/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [String(value || "").trim()].filter(Boolean);
+    if (select.multiple && desiredParts.length) {
+      const matched = new Set();
+      for (let desired of desiredParts) {
+        if (
+          optionTexts.some((t) => /\bA1\b/i.test(t) || /\bC1\b/i.test(t)) &&
+          /fluent|native|proficient|advanced|c1|c2|mastery/i.test(desired.toLowerCase())
+        ) {
+          const cefr =
+            optionTexts.find((t) => /\bC2\b/i.test(t) && /mastery|proficient/i.test(t)) ||
+            optionTexts.find((t) => /\bC1\b/i.test(t)) ||
+            optionTexts.find((t) => /advanced/i.test(t)) ||
+            optionTexts.find((t) => /upper intermediate/i.test(t));
+          if (cefr) desired = cefr;
+        }
+        const target = desired.toLowerCase();
+        let hits = options.filter((o) => (o.textContent || "").trim().toLowerCase() === target);
+        if (!hits.length) {
+          hits = options.filter((o) => {
+            const t = (o.textContent || "").trim().toLowerCase();
+            if (t === target) return true;
+            if (target.length <= 2) return false;
+            return t.startsWith(target + " ") || t.includes(target);
+          });
+        }
+        for (const h of hits) matched.add(h);
+      }
+      if (!matched.size) return false;
+      options.forEach((o) => {
+        o.selected = matched.has(o);
+      });
+      syncNativeSelectUi(select);
+      return true;
+    }
+    let desired = String(value || "").trim();
     if (
       optionTexts.some((t) => /\bA1\b/i.test(t) || /\bC1\b/i.test(t)) &&
       /fluent|native|proficient|advanced|c1|c2|mastery/i.test(desired.toLowerCase())
@@ -15007,8 +15159,7 @@ async function fillGeneratedAnswersInPage(answers) {
     if (!matches.length) return false;
     if (select.multiple) options.forEach((o) => { o.selected = matches.includes(o); });
     else select.value = matches[0].value;
-    select.dispatchEvent(new Event("input", { bubbles: true }));
-    select.dispatchEvent(new Event("change", { bubbles: true }));
+    syncNativeSelectUi(select);
     return true;
   }
 
