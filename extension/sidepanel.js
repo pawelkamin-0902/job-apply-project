@@ -6856,8 +6856,8 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     select.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
-  // Multi-select fields where the applicant should tick MANY options from the list
-  // (tech stack / skills / spoken languages) — not a single GPT pick.
+  // Multi-select fields where GPT should pick MANY options (tech stack / skills / languages),
+  // not a single label — stamped with multi=true for the select-pick prompt.
   function isMultiSelectManyField(label) {
     return /tech\s*stack|technologies|frameworks|\btools\b|skills?(?!\s*level)|what (technologies|tools|skills)|languages?\s+do\s+you\s+speak|second languages|which languages|languages you (speak|know)/i.test(
       String(label || "")
@@ -14181,8 +14181,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     }
 
     // Required native <select>: one real option → pick it; several → stamp for AI option-pick.
-    // <select multiple> tech stack / languages: match the OPTIONS array to profile skills and
-    // select MANY chips (www-careers-page-com-20261210T172905Z — GPT returned only "Python").
+    // Tech stack / languages <select multiple>: always GPT (resume + profile in the prompt)
+    // with multi=true — local skill matching picked wrong chips and skipped GPT
+    // (www-careers-page-com-20261210T195503Z).
     if (tag === "select" && isRequiredField(element, host)) {
       const optionLabels = [...element.options]
         .map((o) => cleanedText(o).trim())
@@ -14190,31 +14191,6 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       if (optionLabels.length === 1 && (await fillSingle(element, optionLabels[0]))) {
         filled.push({ label, value: optionLabels[0], source: "only-option" });
         continue;
-      }
-      if (element.multiple && optionLabels.length > 1 && isMultiSelectManyField(label)) {
-        // Tech stack / skills: match profile.skills tokens only — soft experience-blob matching
-        // falsely selected "Unreal Engine" / "Social Engineer Toolkit" from job title "Engineer"
-        // (www-careers-page-com-20261210T195503Z).
-        let picks = pickCheckboxOptionsFromProfile(optionLabels, { strictTokensOnly: true });
-        // Huge lists (1000+ tech options): keep exact/token hits so we don't select hundreds.
-        if (picks.length > 40) {
-          const skillCtx = profileSkillTokens();
-          const exact = optionLabels.filter((lab) =>
-            skillCtx.tokens.some((sk) => String(lab).toLowerCase() === String(sk).toLowerCase())
-          );
-          if (exact.length) picks = exact;
-          else picks = picks.slice(0, 40);
-        }
-        if (picks.length && setSelectValue(element, picks)) {
-          await sleep(80); // MAIN select2 bridge via postMessage
-          console.info(
-            `[Auto Fill][multi-select] "${label}" -> ${picks.length} option(s): ${picks.slice(0, 12).join(", ")}${
-              picks.length > 12 ? "…" : ""
-            }`
-          );
-          filled.push({ label, value: picks.join(", "), source: "profile" });
-          continue;
-        }
       }
       if (optionLabels.length > 1) {
         const idx = stampIdx(element, label);
@@ -14225,7 +14201,8 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           canGenerate: false,
           options: optionLabels,
           maxLength: typeof fieldMaxLength === "function" ? fieldMaxLength(element) : null,
-          multi: Boolean(element.multiple),
+          // Force multi for tech stack / spoken languages even if the host mis-marked the control
+          multi: Boolean(element.multiple) || isMultiSelectManyField(label),
         });
         continue;
       }
