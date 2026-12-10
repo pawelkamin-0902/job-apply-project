@@ -5210,8 +5210,35 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     // to still see markers that are legitimately hidden from assistive tech but very much still
     // real, visible required indicators for a sighted applicant filling the form.
     if (element.id) {
-      const labelEl = document.querySelector(`label[for="${CSS.escape(element.id)}"]`);
+      const root = (element.getRootNode && element.getRootNode()) || document;
+      const scope = root.querySelector ? root : document;
+      let labelEl = null;
+      try {
+        labelEl = scope.querySelector(`label[for="${CSS.escape(element.id)}"]`);
+      } catch {
+        labelEl = null;
+      }
+      if (!labelEl) {
+        try {
+          labelEl = document.querySelector(`label[for="${CSS.escape(element.id)}"]`);
+        } catch {
+          labelEl = null;
+        }
+      }
       if (labelEl && /[*•✱]/.test(labelEl.textContent || "")) return true;
+    }
+    // Manatal / careers-page.com: required is `<label for="">Question: <span>*</span></label>`
+    // beside the control — empty `for` breaks label[for=id]. Select2 also injects a search
+    // <input>, so findLabelInAncestors bails (2 controls) and resolveOwnLabel falls through
+    // to the placeholder without "*", then Auto Fill skips real required Nationality /
+    // English / tech stack / work model as "optional" (www-careers-page-com-20261210T135217Z).
+    const manatalGroup =
+      (element.closest &&
+        element.closest(".form-group, .form-field, .field-group, [class*='formGroup']")) ||
+      (host && host.closest && host.closest(".form-group, .form-field, .field-group, [class*='formGroup']"));
+    if (manatalGroup) {
+      const groupLabel = manatalGroup.querySelector(":scope > label, label");
+      if (groupLabel && /[*•✱]/.test(groupLabel.textContent || "")) return true;
     }
     // Zoho Recruit career-site screening forms: required is ONLY marked via
     // `<span class="crc-form-mandatory" aria-hidden="true">*</span>` on a sibling
@@ -5750,7 +5777,8 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     // Only fields whose SUBJECT is a LinkedIn profile/URL — not questions that merely mention
     // LinkedIn as an example source (apaleo GH 20260813T100213Z: "How did you hear… LinkedIn,
     // or other sources" got the profile URL).
-    { re: /linkedin\s*(profile|url|link|address)|^(linked\s*in|linkedin)\s*$/i, get: (p) => p.contact.linkedin },
+    // "Linekdin URL" is a real Manatal typo (www-careers-page-com-20261210T135217Z).
+    { re: /linked(?:in|ln)\s*(profile|url|link|address)?|^(linked\s*in|linkedin|linekdin)\s*:?\s*$/i, get: (p) => p.contact.linkedin },
     {
       re: /github\s*(user\s*name|username|handle|profile|url|link)|please (enter|add) your github|^github\s*$/i,
       get: (p, _el, fieldLabel) =>
@@ -6084,7 +6112,8 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     },
     {
       key: "years_experience",
-      re: /\bhow many years\b.*\bexperience\b|\byears of experience\b.*\b(field|role|have)\b/i,
+      // "Total years of experience" (Manatal) has no "field/role/have" after it.
+      re: /\bhow many years\b.*\bexperience\b|\b(?:total\s+)?years of experience\b/i,
     },
     {
       key: "hear_about",
@@ -18757,7 +18786,8 @@ function captureSampleInPage(profile, qaBank) {
     // Only fields whose SUBJECT is a LinkedIn profile/URL — not questions that merely mention
     // LinkedIn as an example source (apaleo GH 20260813T100213Z: "How did you hear… LinkedIn,
     // or other sources" got the profile URL).
-    { re: /linkedin\s*(profile|url|link|address)|^(linked\s*in|linkedin)\s*$/i, get: (p) => p.contact.linkedin },
+    // "Linekdin URL" is a real Manatal typo (www-careers-page-com-20261210T135217Z).
+    { re: /linked(?:in|ln)\s*(profile|url|link|address)?|^(linked\s*in|linkedin|linekdin)\s*:?\s*$/i, get: (p) => p.contact.linkedin },
     {
       re: /github\s*(user\s*name|username|handle|profile|url|link)|please (enter|add) your github|^github\s*$/i,
       get: (p, _el, fieldLabel) =>
@@ -18985,7 +19015,8 @@ function captureSampleInPage(profile, qaBank) {
     },
     {
       key: "years_experience",
-      re: /\bhow many years\b.*\bexperience\b|\byears of experience\b.*\b(field|role|have)\b/i,
+      // "Total years of experience" (Manatal) has no "field/role/have" after it.
+      re: /\bhow many years\b.*\bexperience\b|\b(?:total\s+)?years of experience\b/i,
     },
     {
       key: "hear_about",
