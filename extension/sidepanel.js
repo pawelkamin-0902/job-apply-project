@@ -8472,8 +8472,8 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     };
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const ashbyLoc = typeof isAshbyLocationField === "function" && isAshbyLocationField(element);
-    // Ashby: try city then country tokens until one Places pick commits (competing autofillers
-    // on ashbyhq do the same — Warsaw alone can yield only a highlight).
+    // Ashby Places: city first, then full "City, Country". NEVER bare country alone —
+    // "Poland" matches country rows / Kiribati and leaves the menu open (20261210T070443Z).
     const locationSearchTerms = (() => {
       if (!ashbyLoc) return [query];
       const seen = new Set();
@@ -8486,9 +8486,21 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         seen.add(key);
         out.push(t);
       };
-      add(query);
-      for (const part of desiredRaw.split(/[\s,/|_]+/)) add(part);
-      return out.slice(0, 4);
+      const city = (query || desiredRaw.split(",")[0] || "").trim();
+      add(city);
+      if (desiredRaw && desiredRaw.toLowerCase() !== city.toLowerCase()) add(desiredRaw);
+      // Optional second city-shaped token only (e.g. district) — skip country-only tokens.
+      const country = (desiredRaw.split(",")[1] || "").trim();
+      for (const part of desiredRaw.split(/[\s,/|_]+/)) {
+        const p = part.trim();
+        if (!p) continue;
+        if (country && p.toLowerCase() === country.toLowerCase() && p.toLowerCase() !== city.toLowerCase()) {
+          continue;
+        }
+        if (p.toLowerCase() === city.toLowerCase()) continue;
+        add(p);
+      }
+      return out.slice(0, 3);
     })();
 
     // Ashby autocomplete opens on typing, not on click — click/open/click again reopens an
@@ -8593,8 +8605,10 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       query = term;
       log(`2 type "${term}" (keep focus, no blur)`);
       setComboboxFilterText(element, "", { keepFocus: true });
-      await sleep(ashbyLoc ? 40 : 80);
+      await sleep(ashbyLoc ? 120 : 80);
       setComboboxFilterText(element, term, { keepFocus: true });
+      // Give Google Places / Ashby time to fetch before the empty-poll clock starts.
+      await sleep(ashbyLoc ? 400 : 0);
       log("3 waiting for search results");
 
       let options = [];
@@ -8605,8 +8619,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       // vs 20260813T133621Z: 12-poll cap aborted at poll#10 still-loading). Empty
       // (non-loading) waits still abort quickly so misrouted selects don't burn 8s.
       let emptyPolls = 0;
-      const pollLimit = ashbyLoc ? 30 : 50;
-      const pollMs = ashbyLoc ? 120 : 200;
+      // Ashby Places is slow/jittery — 070443Z aborted Warsaw after ~1s (8×120ms) then fell
+      // through to bare "Poland". Wait several seconds before giving up on a city term.
+      const pollLimit = ashbyLoc ? 40 : 50;
+      const pollMs = ashbyLoc ? 200 : 200;
+      const emptyAbort = ashbyLoc ? 20 : 6; // ashby: ~4s of empty polls
       for (let poll = 0; poll < pollLimit; poll++) {
         await sleep(pollMs);
         const found = readOptions();
@@ -8626,7 +8643,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           stable = 0;
           lastSig = "";
           options = [];
-          if (emptyPolls >= (ashbyLoc ? 8 : 6)) {
+          if (emptyPolls >= emptyAbort) {
             log(`3 abort term - ${emptyPolls} empty polls`);
             break;
           }
@@ -8653,19 +8670,57 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
 
       if (!options.length) {
         log(`3 no options for term "${term}" — trying next`);
+        try {
+          const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
+          element.dispatchEvent(new KeyboardEvent("keydown", esc));
+          element.dispatchEvent(new KeyboardEvent("keyup", esc));
+        } catch {
+          /* ignore */
+        }
+        await sleep(ashbyLoc ? 250 : 80);
         continue;
       }
 
       const q = term.toLowerCase();
       const cityOnly = q.split(",")[0].trim();
+      const profileCity = String(desiredRaw.split(",")[0] || query || "")
+        .trim()
+        .toLowerCase();
+      const optionText = (o) => (o.textContent || "").replace(/\s+/g, " ").trim();
+      const isPlaceShaped = (t) => /,/.test(t) && t.length > cityOnly.length + 2;
+      // Prefer a city place row ("Warsaw, Masovian…") over bare country ("Poland").
       const match =
-        options.find((o) => (o.textContent || "").trim().toLowerCase() === q) ||
         options.find((o) => {
-          const t = (o.textContent || "").trim().toLowerCase();
+          const t = optionText(o);
+          const low = t.toLowerCase();
+          return isPlaceShaped(t) && (low.startsWith(cityOnly + ",") || low.startsWith(cityOnly + " "));
+        }) ||
+        options.find((o) => {
+          const t = optionText(o);
+          const low = t.toLowerCase();
+          return (
+            isPlaceShaped(t) &&
+            profileCity &&
+            (low.startsWith(profileCity + ",") || low.includes(profileCity))
+          );
+        }) ||
+        options.find((o) => {
+          const t = optionText(o).toLowerCase();
           return t.startsWith(cityOnly + ",") || t.startsWith(cityOnly + " ");
         }) ||
-        options.find((o) => (o.textContent || "").toLowerCase().includes(cityOnly)) ||
-        options[0];
+        options.find((o) => optionText(o).toLowerCase() === q && isPlaceShaped(optionText(o))) ||
+        options.find((o) => optionText(o).toLowerCase().includes(cityOnly) && isPlaceShaped(optionText(o))) ||
+        (ashbyLoc
+          ? null
+          : options.find((o) => optionText(o).toLowerCase() === q) ||
+            options.find((o) => optionText(o).toLowerCase().includes(cityOnly)) ||
+            options[0]);
+      if (!match) {
+        log(`4 no place-shaped option for term "${term}" — trying next`, {
+          sample: options.slice(0, 5).map((o) => optionText(o)),
+        });
+        continue;
+      }
       const pickText = (match.textContent || "").replace(/\s+/g, " ").trim();
       log(`4 selecting "${pickText}"`);
       const optionRef = match;
@@ -8719,6 +8774,19 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       log("FAILED - empty search terms");
     } else if (!ok) {
       log("FAILED - no Places commit after search terms", { searchTerms: locationSearchTerms });
+      // Clear the typed filter (e.g. bare "Poland") and close the listbox so we don't leave
+      // an open dropdown on a failed attempt (20261210T070443Z).
+      try {
+        const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
+        element.dispatchEvent(new KeyboardEvent("keydown", esc));
+        element.dispatchEvent(new KeyboardEvent("keyup", esc));
+        setComboboxFilterText(element, "", { keepFocus: false });
+        element.dispatchEvent(new KeyboardEvent("keydown", esc));
+        element.dispatchEvent(new KeyboardEvent("keyup", esc));
+        element.blur();
+      } catch {
+        /* ignore */
+      }
     }
     if (ok) {
       try {
@@ -15754,8 +15822,8 @@ async function fillGeneratedAnswersInPage(answers) {
     };
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const ashbyLoc = typeof isAshbyLocationField === "function" && isAshbyLocationField(element);
-    // Ashby: try city then country tokens until one Places pick commits (competing autofillers
-    // on ashbyhq do the same — Warsaw alone can yield only a highlight).
+    // Ashby Places: city first, then full "City, Country". NEVER bare country alone —
+    // "Poland" matches country rows / Kiribati and leaves the menu open (20261210T070443Z).
     const locationSearchTerms = (() => {
       if (!ashbyLoc) return [query];
       const seen = new Set();
@@ -15768,9 +15836,21 @@ async function fillGeneratedAnswersInPage(answers) {
         seen.add(key);
         out.push(t);
       };
-      add(query);
-      for (const part of desiredRaw.split(/[\s,/|_]+/)) add(part);
-      return out.slice(0, 4);
+      const city = (query || desiredRaw.split(",")[0] || "").trim();
+      add(city);
+      if (desiredRaw && desiredRaw.toLowerCase() !== city.toLowerCase()) add(desiredRaw);
+      // Optional second city-shaped token only (e.g. district) — skip country-only tokens.
+      const country = (desiredRaw.split(",")[1] || "").trim();
+      for (const part of desiredRaw.split(/[\s,/|_]+/)) {
+        const p = part.trim();
+        if (!p) continue;
+        if (country && p.toLowerCase() === country.toLowerCase() && p.toLowerCase() !== city.toLowerCase()) {
+          continue;
+        }
+        if (p.toLowerCase() === city.toLowerCase()) continue;
+        add(p);
+      }
+      return out.slice(0, 3);
     })();
 
     // Ashby autocomplete opens on typing, not on click — click/open/click again reopens an
@@ -15875,8 +15955,10 @@ async function fillGeneratedAnswersInPage(answers) {
       query = term;
       log(`2 type "${term}" (keep focus, no blur)`);
       setComboboxFilterText(element, "", { keepFocus: true });
-      await sleep(ashbyLoc ? 40 : 80);
+      await sleep(ashbyLoc ? 120 : 80);
       setComboboxFilterText(element, term, { keepFocus: true });
+      // Give Google Places / Ashby time to fetch before the empty-poll clock starts.
+      await sleep(ashbyLoc ? 400 : 0);
       log("3 waiting for search results");
 
       let options = [];
@@ -15887,8 +15969,11 @@ async function fillGeneratedAnswersInPage(answers) {
       // vs 20260813T133621Z: 12-poll cap aborted at poll#10 still-loading). Empty
       // (non-loading) waits still abort quickly so misrouted selects don't burn 8s.
       let emptyPolls = 0;
-      const pollLimit = ashbyLoc ? 30 : 50;
-      const pollMs = ashbyLoc ? 120 : 200;
+      // Ashby Places is slow/jittery — 070443Z aborted Warsaw after ~1s (8×120ms) then fell
+      // through to bare "Poland". Wait several seconds before giving up on a city term.
+      const pollLimit = ashbyLoc ? 40 : 50;
+      const pollMs = ashbyLoc ? 200 : 200;
+      const emptyAbort = ashbyLoc ? 20 : 6; // ashby: ~4s of empty polls
       for (let poll = 0; poll < pollLimit; poll++) {
         await sleep(pollMs);
         const found = readOptions();
@@ -15908,7 +15993,7 @@ async function fillGeneratedAnswersInPage(answers) {
           stable = 0;
           lastSig = "";
           options = [];
-          if (emptyPolls >= (ashbyLoc ? 8 : 6)) {
+          if (emptyPolls >= emptyAbort) {
             log(`3 abort term - ${emptyPolls} empty polls`);
             break;
           }
@@ -15935,19 +16020,57 @@ async function fillGeneratedAnswersInPage(answers) {
 
       if (!options.length) {
         log(`3 no options for term "${term}" — trying next`);
+        try {
+          const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
+          element.dispatchEvent(new KeyboardEvent("keydown", esc));
+          element.dispatchEvent(new KeyboardEvent("keyup", esc));
+        } catch {
+          /* ignore */
+        }
+        await sleep(ashbyLoc ? 250 : 80);
         continue;
       }
 
       const q = term.toLowerCase();
       const cityOnly = q.split(",")[0].trim();
+      const profileCity = String(desiredRaw.split(",")[0] || query || "")
+        .trim()
+        .toLowerCase();
+      const optionText = (o) => (o.textContent || "").replace(/\s+/g, " ").trim();
+      const isPlaceShaped = (t) => /,/.test(t) && t.length > cityOnly.length + 2;
+      // Prefer a city place row ("Warsaw, Masovian…") over bare country ("Poland").
       const match =
-        options.find((o) => (o.textContent || "").trim().toLowerCase() === q) ||
         options.find((o) => {
-          const t = (o.textContent || "").trim().toLowerCase();
+          const t = optionText(o);
+          const low = t.toLowerCase();
+          return isPlaceShaped(t) && (low.startsWith(cityOnly + ",") || low.startsWith(cityOnly + " "));
+        }) ||
+        options.find((o) => {
+          const t = optionText(o);
+          const low = t.toLowerCase();
+          return (
+            isPlaceShaped(t) &&
+            profileCity &&
+            (low.startsWith(profileCity + ",") || low.includes(profileCity))
+          );
+        }) ||
+        options.find((o) => {
+          const t = optionText(o).toLowerCase();
           return t.startsWith(cityOnly + ",") || t.startsWith(cityOnly + " ");
         }) ||
-        options.find((o) => (o.textContent || "").toLowerCase().includes(cityOnly)) ||
-        options[0];
+        options.find((o) => optionText(o).toLowerCase() === q && isPlaceShaped(optionText(o))) ||
+        options.find((o) => optionText(o).toLowerCase().includes(cityOnly) && isPlaceShaped(optionText(o))) ||
+        (ashbyLoc
+          ? null
+          : options.find((o) => optionText(o).toLowerCase() === q) ||
+            options.find((o) => optionText(o).toLowerCase().includes(cityOnly)) ||
+            options[0]);
+      if (!match) {
+        log(`4 no place-shaped option for term "${term}" — trying next`, {
+          sample: options.slice(0, 5).map((o) => optionText(o)),
+        });
+        continue;
+      }
       const pickText = (match.textContent || "").replace(/\s+/g, " ").trim();
       log(`4 selecting "${pickText}"`);
       const optionRef = match;
@@ -16001,6 +16124,19 @@ async function fillGeneratedAnswersInPage(answers) {
       log("FAILED - empty search terms");
     } else if (!ok) {
       log("FAILED - no Places commit after search terms", { searchTerms: locationSearchTerms });
+      // Clear the typed filter (e.g. bare "Poland") and close the listbox so we don't leave
+      // an open dropdown on a failed attempt (20261210T070443Z).
+      try {
+        const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
+        element.dispatchEvent(new KeyboardEvent("keydown", esc));
+        element.dispatchEvent(new KeyboardEvent("keyup", esc));
+        setComboboxFilterText(element, "", { keepFocus: false });
+        element.dispatchEvent(new KeyboardEvent("keydown", esc));
+        element.dispatchEvent(new KeyboardEvent("keyup", esc));
+        element.blur();
+      } catch {
+        /* ignore */
+      }
     }
     if (ok) {
       try {
