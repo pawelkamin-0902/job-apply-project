@@ -8378,25 +8378,57 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       } catch {
         /* ignore */
       }
-      // Never Escape on Ashby after a place commit — Escape clears the value and reopens
-      // an empty listbox (20261210T070807Z: SUCCESS Masovian → value="" + dropdown open).
+      // Never Escape after commit. Blur + outside click; lock against later refocus reopen
+      // (20261210T071048Z settled closed then opened again with value intact).
+      try {
+        element.blur();
+      } catch {
+        /* ignore */
+      }
+      try {
+        if (element.getAttribute("data-af-places-lock") !== "1") {
+          element.setAttribute("data-af-places-lock", "1");
+          const blockReopen = (ev) => {
+            if (element.getAttribute("data-af-places-committed") !== "1") return;
+            try {
+              ev.preventDefault();
+              ev.stopImmediatePropagation();
+            } catch {
+              /* ignore */
+            }
+            try {
+              element.blur();
+            } catch {
+              /* ignore */
+            }
+          };
+          element.addEventListener("focus", blockReopen, true);
+          element.addEventListener("focusin", blockReopen, true);
+          element.addEventListener("mousedown", blockReopen, true);
+        }
+      } catch {
+        /* ignore */
+      }
       if (element.getAttribute("aria-expanded") === "true") {
         try {
-          element.blur();
-        } catch {
-          /* ignore */
-        }
-        try {
-          const fieldEntry =
-            element.closest &&
-            element.closest(".ashby-application-form-field-entry, [data-field-path]");
-          const nextEntry = fieldEntry && fieldEntry.nextElementSibling;
-          const nextFocus =
-            (nextEntry &&
-              nextEntry.querySelector &&
-              nextEntry.querySelector('button, input:not([type="hidden"]), textarea')) ||
-            null;
-          if (nextFocus && nextFocus.focus) nextFocus.focus();
+          const sink =
+            document.querySelector("#_systemfield_name, input.ashby-application-form-input-text") ||
+            document.body;
+          if (sink) {
+            const r = sink.getBoundingClientRect();
+            const opts = {
+              bubbles: true,
+              cancelable: true,
+              view: window,
+              button: 0,
+              clientX: Math.max(1, r.left + 6),
+              clientY: Math.max(1, r.top + 6),
+            };
+            sink.dispatchEvent(new MouseEvent("mousedown", opts));
+            sink.dispatchEvent(new MouseEvent("mouseup", { ...opts, buttons: 0 }));
+            sink.dispatchEvent(new MouseEvent("click", opts));
+            if (sink.focus) sink.focus();
+          }
         } catch {
           /* ignore */
         }
@@ -8808,76 +8840,110 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         /* ignore */
       }
       if (ashbyLoc) {
-        // After a good Places pick: blur + move focus away. NEVER Escape — on Ashby Escape
-        // clears the committed value back to placeholder and leaves the list open
-        // (20261210T070807Z: SUCCESS Masovian → Start typing… + dropdown).
-        const moveFocusAway = () => {
+        // Keep the committed place, close the list without Escape, and block later focus from
+        // reopening it (20261210T071048Z: settled expanded=false then dropdown open again
+        // with value still Masovian — something refocused the input during later fills/GPT).
+        const outsideCloseAshbyMenu = () => {
           try {
             element.blur();
           } catch {
             /* ignore */
           }
+          const sink =
+            document.querySelector(
+              "#_systemfield_name, input.ashby-application-form-input-text, textarea.ashby-application-form-input-textarea"
+            ) ||
+            document.querySelector(".ashby-application-form-section-container") ||
+            document.body;
+          if (!sink) return;
+          let x = 4;
+          let y = 4;
           try {
-            const fieldEntry =
-              element.closest &&
-              element.closest(".ashby-application-form-field-entry, [data-field-path]");
-            const nextEntry = fieldEntry && fieldEntry.nextElementSibling;
-            const nextFocus =
-              (nextEntry &&
-                nextEntry.querySelector &&
-                nextEntry.querySelector(
-                  'button, input:not([type="hidden"]), textarea'
-                )) ||
-              null;
-            if (nextFocus && nextFocus.focus) {
-              nextFocus.focus();
-              return;
-            }
+            const r = sink.getBoundingClientRect();
+            x = Math.max(1, r.left + 6);
+            y = Math.max(1, r.top + 6);
           } catch {
             /* ignore */
           }
+          const opts = {
+            bubbles: true,
+            cancelable: true,
+            view: window,
+            button: 0,
+            clientX: x,
+            clientY: y,
+          };
           try {
-            if (document.body) {
-              document.body.tabIndex = -1;
-              document.body.focus();
+            if (typeof PointerEvent === "function") {
+              sink.dispatchEvent(new PointerEvent("pointerdown", { ...opts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+            }
+            sink.dispatchEvent(new MouseEvent("mousedown", opts));
+            if (typeof PointerEvent === "function") {
+              sink.dispatchEvent(
+                new PointerEvent("pointerup", {
+                  ...opts,
+                  buttons: 0,
+                  pointerId: 1,
+                  pointerType: "mouse",
+                  isPrimary: true,
+                })
+              );
+            }
+            sink.dispatchEvent(new MouseEvent("mouseup", { ...opts, buttons: 0 }));
+            sink.dispatchEvent(new MouseEvent("click", opts));
+            if (sink.focus) sink.focus();
+          } catch {
+            /* ignore */
+          }
+        };
+        const lockAshbyLocationCombobox = (el) => {
+          if (!el || el.getAttribute("data-af-places-lock") === "1") return;
+          el.setAttribute("data-af-places-lock", "1");
+          const blockReopen = (ev) => {
+            if (el.getAttribute("data-af-places-committed") !== "1") return;
+            try {
+              ev.preventDefault();
+              ev.stopImmediatePropagation();
+            } catch {
+              /* ignore */
+            }
+            try {
+              el.blur();
+            } catch {
+              /* ignore */
+            }
+          };
+          el.addEventListener("focus", blockReopen, true);
+          el.addEventListener("focusin", blockReopen, true);
+          el.addEventListener("mousedown", blockReopen, true);
+          try {
+            const wrap =
+              (el.closest && el.closest("[class*='_inputContainer'], [class*='inputContainer']")) ||
+              el.parentElement;
+            const toggle = wrap && wrap.querySelector && wrap.querySelector("button");
+            if (toggle) {
+              toggle.addEventListener("mousedown", blockReopen, true);
+              toggle.addEventListener("click", blockReopen, true);
             }
           } catch {
             /* ignore */
           }
         };
-        moveFocusAway();
-        await sleep(120);
-        // If still expanded, outside-click the next control — still no Escape.
+        lockAshbyLocationCombobox(element);
+        outsideCloseAshbyMenu();
+        await sleep(150);
         if (element.getAttribute("aria-expanded") === "true") {
-          log("5b menu still open — outside click (no Escape)");
-          moveFocusAway();
-          try {
-            const fieldEntry =
-              element.closest &&
-              element.closest(".ashby-application-form-field-entry, [data-field-path]");
-            const nextEntry = fieldEntry && fieldEntry.nextElementSibling;
-            const nextFocus =
-              (nextEntry &&
-                nextEntry.querySelector &&
-                nextEntry.querySelector("button, input:not([type=\"hidden\"]), textarea")) ||
-              null;
-            if (nextFocus && typeof simulateClick === "function") simulateClick(nextFocus);
-            else if (nextFocus) nextFocus.click();
-          } catch {
-            /* ignore */
-          }
-          await sleep(100);
-          try {
-            element.blur();
-          } catch {
-            /* ignore */
-          }
+          log("5b menu still open — outside click retry (no Escape)");
+          outsideCloseAshbyMenu();
+          await sleep(120);
         }
         const still = String(element.value || "").trim();
         if (!still || !/,/.test(still)) {
           log(`5c WARN value lost after dismiss input="${still}"`);
         } else {
-          log(`5c settled input="${still}" expanded=${element.getAttribute("aria-expanded")}`);
+          log(
+            `5c settled input="${still}" expanded=${element.getAttribute("aria-expanded")} locked=1`
+          );
         }
       } else {
         try {
@@ -15754,25 +15820,57 @@ async function fillGeneratedAnswersInPage(answers) {
       } catch {
         /* ignore */
       }
-      // Never Escape on Ashby after a place commit — Escape clears the value and reopens
-      // an empty listbox (20261210T070807Z: SUCCESS Masovian → value="" + dropdown open).
+      // Never Escape after commit. Blur + outside click; lock against later refocus reopen
+      // (20261210T071048Z settled closed then opened again with value intact).
+      try {
+        element.blur();
+      } catch {
+        /* ignore */
+      }
+      try {
+        if (element.getAttribute("data-af-places-lock") !== "1") {
+          element.setAttribute("data-af-places-lock", "1");
+          const blockReopen = (ev) => {
+            if (element.getAttribute("data-af-places-committed") !== "1") return;
+            try {
+              ev.preventDefault();
+              ev.stopImmediatePropagation();
+            } catch {
+              /* ignore */
+            }
+            try {
+              element.blur();
+            } catch {
+              /* ignore */
+            }
+          };
+          element.addEventListener("focus", blockReopen, true);
+          element.addEventListener("focusin", blockReopen, true);
+          element.addEventListener("mousedown", blockReopen, true);
+        }
+      } catch {
+        /* ignore */
+      }
       if (element.getAttribute("aria-expanded") === "true") {
         try {
-          element.blur();
-        } catch {
-          /* ignore */
-        }
-        try {
-          const fieldEntry =
-            element.closest &&
-            element.closest(".ashby-application-form-field-entry, [data-field-path]");
-          const nextEntry = fieldEntry && fieldEntry.nextElementSibling;
-          const nextFocus =
-            (nextEntry &&
-              nextEntry.querySelector &&
-              nextEntry.querySelector('button, input:not([type="hidden"]), textarea')) ||
-            null;
-          if (nextFocus && nextFocus.focus) nextFocus.focus();
+          const sink =
+            document.querySelector("#_systemfield_name, input.ashby-application-form-input-text") ||
+            document.body;
+          if (sink) {
+            const r = sink.getBoundingClientRect();
+            const opts = {
+              bubbles: true,
+              cancelable: true,
+              view: window,
+              button: 0,
+              clientX: Math.max(1, r.left + 6),
+              clientY: Math.max(1, r.top + 6),
+            };
+            sink.dispatchEvent(new MouseEvent("mousedown", opts));
+            sink.dispatchEvent(new MouseEvent("mouseup", { ...opts, buttons: 0 }));
+            sink.dispatchEvent(new MouseEvent("click", opts));
+            if (sink.focus) sink.focus();
+          }
         } catch {
           /* ignore */
         }
@@ -16184,76 +16282,110 @@ async function fillGeneratedAnswersInPage(answers) {
         /* ignore */
       }
       if (ashbyLoc) {
-        // After a good Places pick: blur + move focus away. NEVER Escape — on Ashby Escape
-        // clears the committed value back to placeholder and leaves the list open
-        // (20261210T070807Z: SUCCESS Masovian → Start typing… + dropdown).
-        const moveFocusAway = () => {
+        // Keep the committed place, close the list without Escape, and block later focus from
+        // reopening it (20261210T071048Z: settled expanded=false then dropdown open again
+        // with value still Masovian — something refocused the input during later fills/GPT).
+        const outsideCloseAshbyMenu = () => {
           try {
             element.blur();
           } catch {
             /* ignore */
           }
+          const sink =
+            document.querySelector(
+              "#_systemfield_name, input.ashby-application-form-input-text, textarea.ashby-application-form-input-textarea"
+            ) ||
+            document.querySelector(".ashby-application-form-section-container") ||
+            document.body;
+          if (!sink) return;
+          let x = 4;
+          let y = 4;
           try {
-            const fieldEntry =
-              element.closest &&
-              element.closest(".ashby-application-form-field-entry, [data-field-path]");
-            const nextEntry = fieldEntry && fieldEntry.nextElementSibling;
-            const nextFocus =
-              (nextEntry &&
-                nextEntry.querySelector &&
-                nextEntry.querySelector(
-                  'button, input:not([type="hidden"]), textarea'
-                )) ||
-              null;
-            if (nextFocus && nextFocus.focus) {
-              nextFocus.focus();
-              return;
-            }
+            const r = sink.getBoundingClientRect();
+            x = Math.max(1, r.left + 6);
+            y = Math.max(1, r.top + 6);
           } catch {
             /* ignore */
           }
+          const opts = {
+            bubbles: true,
+            cancelable: true,
+            view: window,
+            button: 0,
+            clientX: x,
+            clientY: y,
+          };
           try {
-            if (document.body) {
-              document.body.tabIndex = -1;
-              document.body.focus();
+            if (typeof PointerEvent === "function") {
+              sink.dispatchEvent(new PointerEvent("pointerdown", { ...opts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+            }
+            sink.dispatchEvent(new MouseEvent("mousedown", opts));
+            if (typeof PointerEvent === "function") {
+              sink.dispatchEvent(
+                new PointerEvent("pointerup", {
+                  ...opts,
+                  buttons: 0,
+                  pointerId: 1,
+                  pointerType: "mouse",
+                  isPrimary: true,
+                })
+              );
+            }
+            sink.dispatchEvent(new MouseEvent("mouseup", { ...opts, buttons: 0 }));
+            sink.dispatchEvent(new MouseEvent("click", opts));
+            if (sink.focus) sink.focus();
+          } catch {
+            /* ignore */
+          }
+        };
+        const lockAshbyLocationCombobox = (el) => {
+          if (!el || el.getAttribute("data-af-places-lock") === "1") return;
+          el.setAttribute("data-af-places-lock", "1");
+          const blockReopen = (ev) => {
+            if (el.getAttribute("data-af-places-committed") !== "1") return;
+            try {
+              ev.preventDefault();
+              ev.stopImmediatePropagation();
+            } catch {
+              /* ignore */
+            }
+            try {
+              el.blur();
+            } catch {
+              /* ignore */
+            }
+          };
+          el.addEventListener("focus", blockReopen, true);
+          el.addEventListener("focusin", blockReopen, true);
+          el.addEventListener("mousedown", blockReopen, true);
+          try {
+            const wrap =
+              (el.closest && el.closest("[class*='_inputContainer'], [class*='inputContainer']")) ||
+              el.parentElement;
+            const toggle = wrap && wrap.querySelector && wrap.querySelector("button");
+            if (toggle) {
+              toggle.addEventListener("mousedown", blockReopen, true);
+              toggle.addEventListener("click", blockReopen, true);
             }
           } catch {
             /* ignore */
           }
         };
-        moveFocusAway();
-        await sleep(120);
-        // If still expanded, outside-click the next control — still no Escape.
+        lockAshbyLocationCombobox(element);
+        outsideCloseAshbyMenu();
+        await sleep(150);
         if (element.getAttribute("aria-expanded") === "true") {
-          log("5b menu still open — outside click (no Escape)");
-          moveFocusAway();
-          try {
-            const fieldEntry =
-              element.closest &&
-              element.closest(".ashby-application-form-field-entry, [data-field-path]");
-            const nextEntry = fieldEntry && fieldEntry.nextElementSibling;
-            const nextFocus =
-              (nextEntry &&
-                nextEntry.querySelector &&
-                nextEntry.querySelector("button, input:not([type=\"hidden\"]), textarea")) ||
-              null;
-            if (nextFocus && typeof simulateClick === "function") simulateClick(nextFocus);
-            else if (nextFocus) nextFocus.click();
-          } catch {
-            /* ignore */
-          }
-          await sleep(100);
-          try {
-            element.blur();
-          } catch {
-            /* ignore */
-          }
+          log("5b menu still open — outside click retry (no Escape)");
+          outsideCloseAshbyMenu();
+          await sleep(120);
         }
         const still = String(element.value || "").trim();
         if (!still || !/,/.test(still)) {
           log(`5c WARN value lost after dismiss input="${still}"`);
         } else {
-          log(`5c settled input="${still}" expanded=${element.getAttribute("aria-expanded")}`);
+          log(
+            `5c settled input="${still}" expanded=${element.getAttribute("aria-expanded")} locked=1`
+          );
         }
       } else {
         try {
