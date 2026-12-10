@@ -7124,104 +7124,102 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     // the Country option stayed aria-selected=false — must still click.
     if (want && already.some((p) => p === want) && !menuOpen) return true;
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const readLive = () =>
+      String(
+        (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(comboEl()) : "") ||
+          (comboEl() && comboEl().value) ||
+          ""
+      )
+        .replace(/\s+/g, " ")
+        .trim();
+    // Place-shaped value (comma) means Ashby/Places already committed — stop immediately.
+    // Further parent clicks / ArrowDown+focus reopen the menu (20261210T065703Z).
+    const placeCommitted = () => {
+      if (comboboxValueCommitted(comboEl(), desiredText)) return true;
+      const live = readLive();
+      return Boolean(live && /,/.test(live) && live.length > 5);
+    };
     const optionStillMounted = () =>
       Boolean(clickEl.isConnected && document.body && document.body.contains(clickEl));
     const mouseOpts = { bubbles: true, cancelable: true, view: window, button: 0 };
-    // Click the option and up to 3 parents (Ashby often binds handlers on wrappers).
+    // Click the option row first; only then one wrapper. Do NOT walk many parents — after a
+    // successful Ashby pick the portal is gone and later clicks land on the input and reopen it.
     const clickTargets = [];
     const pushTarget = (node) => {
       if (node && node instanceof HTMLElement && !clickTargets.includes(node)) clickTargets.push(node);
     };
     pushTarget(clickEl);
-    let parent = clickEl.parentElement;
-    for (let i = 0; i < 3 && parent; i += 1) {
-      pushTarget(parent);
-      parent = parent.parentElement;
-    }
-    pushTarget(match);
+    if (clickEl.parentElement) pushTarget(clickEl.parentElement);
+    if (match && match !== clickEl) pushTarget(match);
     for (const target of clickTargets) {
+      if (placeCommitted() && !optionStillMounted()) return true;
+      if (placeCommitted() && comboEl() && comboEl().getAttribute("aria-expanded") !== "true") {
+        return true;
+      }
       try {
-        if (target.scrollIntoView) target.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        if (target.scrollIntoView) target.scrollIntoView({ block: "nearest", behavior: "auto" });
       } catch {
         /* ignore */
       }
-      await sleep(80);
+      await sleep(40);
       try {
         target.dispatchEvent(new MouseEvent("mouseenter", mouseOpts));
         target.dispatchEvent(new MouseEvent("mouseover", mouseOpts));
-      } catch {
-        /* ignore */
-      }
-      await sleep(50);
-      try {
         target.dispatchEvent(new MouseEvent("mousedown", mouseOpts));
         target.dispatchEvent(new MouseEvent("mouseup", mouseOpts));
         target.click();
       } catch {
         /* ignore */
       }
-      await sleep(200);
-      if (comboboxValueCommitted(comboEl(), desiredText)) return true;
-      // Ashby: successful pick unmounts the suggestion row.
+      await sleep(180);
+      if (placeCommitted()) return true;
       if (!optionStillMounted()) {
-        await sleep(250);
-        if (comboboxValueCommitted(comboEl(), desiredText)) return true;
-        const live = String(
-          (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(comboEl()) : "") ||
-            (comboEl() && comboEl().value) ||
-            ""
-        ).trim();
-        if (live && /,/.test(live)) return true;
+        await sleep(120);
+        if (placeCommitted()) return true;
       }
     }
+    if (placeCommitted()) return true;
     if (await trustedClick(clickEl)) {
-      await sleep(150);
+      await sleep(120);
     }
-    if (comboboxValueCommitted(comboEl(), desiredText)) return true;
-    // ArrowDown then Enter — Ashby commits the active descendant this way more reliably
-    // than Enter alone when the row was only highlighted.
-    const enterTarget = comboEl() || clickEl;
-    try {
-      if (enterTarget && enterTarget.focus) enterTarget.focus();
-      enterTarget.dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: "ArrowDown",
-          code: "ArrowDown",
-          keyCode: 40,
-          which: 40,
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-        })
-      );
-      await sleep(150);
-      for (const type of ["keydown", "keypress", "keyup"]) {
+    if (placeCommitted()) return true;
+    // ArrowDown+Enter only when still open and not yet place-committed — focusing the input
+    // after a good pick reopens Ashby's listbox (20261210T065703Z).
+    if (comboEl() && comboEl().getAttribute("aria-expanded") === "true" && !placeCommitted()) {
+      const enterTarget = comboEl() || clickEl;
+      try {
+        if (enterTarget && enterTarget.focus) enterTarget.focus();
         enterTarget.dispatchEvent(
-          new KeyboardEvent(type, {
-            key: "Enter",
-            code: "Enter",
-            keyCode: 13,
-            which: 13,
+          new KeyboardEvent("keydown", {
+            key: "ArrowDown",
+            code: "ArrowDown",
+            keyCode: 40,
+            which: 40,
             bubbles: true,
             cancelable: true,
             composed: true,
           })
         );
+        await sleep(100);
+        for (const type of ["keydown", "keypress", "keyup"]) {
+          enterTarget.dispatchEvent(
+            new KeyboardEvent(type, {
+              key: "Enter",
+              code: "Enter",
+              keyCode: 13,
+              which: 13,
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+            })
+          );
+        }
+        await sleep(180);
+      } catch {
+        /* ignore */
       }
-      await sleep(200);
-    } catch {
-      /* ignore */
     }
-    if (comboboxValueCommitted(comboEl(), desiredText)) return true;
-    if (!optionStillMounted()) {
-      const live = String(
-        (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(comboEl()) : "") ||
-          (comboEl() && comboEl().value) ||
-          ""
-      ).trim();
-      if (live && /,/.test(live)) return true;
-    }
-    return false;
+    return placeCommitted();
   }
 
   // SAP SuccessFactors RCM paginated picklists (`rcmpaginatedselectinput` inside
@@ -8380,6 +8378,17 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       } catch {
         /* ignore */
       }
+      // Close a leftover open listbox without clearing the committed place.
+      if (element.getAttribute("aria-expanded") === "true") {
+        const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
+        element.dispatchEvent(new KeyboardEvent("keydown", esc));
+        element.dispatchEvent(new KeyboardEvent("keyup", esc));
+        try {
+          element.blur();
+        } catch {
+          /* ignore */
+        }
+      }
       return true;
     }
 
@@ -8531,6 +8540,16 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     };
     const pressEnterOnInput = async () => {
       try {
+        // If a place is already committed, do not focus/ArrowDown — that reopens Ashby's
+        // listbox on the filled value (20261210T065703Z).
+        const liveNow = String(element.value || reactSelectDisplayValue(element) || "").trim();
+        if (ashbyLoc && /,/.test(liveNow) && liveNow.length > 5) {
+          const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
+          element.dispatchEvent(new KeyboardEvent("keydown", esc));
+          element.dispatchEvent(new KeyboardEvent("keyup", esc));
+          element.blur();
+          return;
+        }
         element.focus();
         if (ashbyLoc) {
           element.dispatchEvent(
@@ -8704,12 +8723,76 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     if (ok) {
       try {
         element.setAttribute("data-af-places-committed", "1");
-        element.blur();
       } catch {
         /* ignore */
       }
-      if (ashbyLoc) await sleep(400);
-      if (!ashbyLoc) await dismissOpenGreenhouseComboboxes(element);
+      if (ashbyLoc) {
+        // Ashby floating-ui reopens if the input keeps focus after a pick (20261210T065703Z:
+        // SUCCESS expanded=false then dropdown open again with committed=1). Escape + blur +
+        // move focus to the next field; never leave the location combobox focused.
+        const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
+        for (let dismissTry = 0; dismissTry < 4; dismissTry += 1) {
+          try {
+            element.dispatchEvent(new KeyboardEvent("keydown", esc));
+            element.dispatchEvent(new KeyboardEvent("keyup", esc));
+            element.blur();
+          } catch {
+            /* ignore */
+          }
+          await sleep(80);
+          if (element.getAttribute("aria-expanded") !== "true") break;
+          try {
+            const fieldEntry =
+              element.closest &&
+              element.closest(".ashby-application-form-field-entry, [data-field-path]");
+            const nextEntry = fieldEntry && fieldEntry.nextElementSibling;
+            const nextFocus =
+              (nextEntry &&
+                nextEntry.querySelector &&
+                nextEntry.querySelector(
+                  'button, input:not([type="hidden"]), textarea, [role="combobox"]'
+                )) ||
+              null;
+            if (nextFocus && nextFocus.focus) nextFocus.focus();
+            else if (document.body && document.body.tabIndex >= -1) {
+              try {
+                document.body.tabIndex = -1;
+              } catch {
+                /* ignore */
+              }
+              document.body.focus();
+            }
+            document.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+            document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+          } catch {
+            /* ignore */
+          }
+          await sleep(80);
+        }
+        try {
+          element.blur();
+        } catch {
+          /* ignore */
+        }
+        await sleep(120);
+        if (element.getAttribute("aria-expanded") === "true") {
+          log("5b WARN menu still open after dismiss — forcing Escape");
+          element.dispatchEvent(new KeyboardEvent("keydown", esc));
+          element.dispatchEvent(new KeyboardEvent("keyup", esc));
+          try {
+            element.blur();
+          } catch {
+            /* ignore */
+          }
+        }
+      } else {
+        try {
+          element.blur();
+        } catch {
+          /* ignore */
+        }
+        await dismissOpenGreenhouseComboboxes(element);
+      }
     } else {
       const esc = { key: "Escape", code: "Escape", bubbles: true, cancelable: true };
       element.dispatchEvent(new KeyboardEvent("keydown", esc));
@@ -8873,6 +8956,18 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
             comboboxFieldLabel(element) || ""
           ));
       if (earlyPlaces) {
+        if (
+          element.getAttribute &&
+          element.getAttribute("data-af-places-committed") === "1" &&
+          ((typeof locationFieldAlreadyFilled === "function" &&
+            locationFieldAlreadyFilled(element, desiredText)) ||
+            /,/.test(String(displayAtStart || element.value || "")))
+        ) {
+          comboboxTrace(element, `skip Places — already committed -> "${displayAtStart || element.value}"`, {
+            displayAtStart,
+          });
+          return true;
+        }
         comboboxTrace(element, `early Places path -> "${desiredText}"`, { displayAtStart });
         return await fillGreenhouseLocationPlaces(element, desiredText, comboboxOpenTarget(element));
       }
@@ -14597,110 +14692,119 @@ async function fillGeneratedAnswersInPage(answers) {
     const want = desiredText.replace(/\s+/g, " ").trim().toLowerCase();
     const combo = comboEl();
     const menuOpen = Boolean(combo && combo.getAttribute && combo.getAttribute("aria-expanded") === "true");
-    // Ashby highlight ≠ commit while menu open (20261210T064132Z).
-    if (clickEl.getAttribute && clickEl.getAttribute("aria-selected") === "true" && !menuOpen) {
+    // Ashby marks the highlighted row aria-selected=true while the menu is still open —
+    // that is NOT a commit (20261210T064132Z: returned early, never clicked Masovian).
+    if (
+      clickEl.getAttribute &&
+      clickEl.getAttribute("aria-selected") === "true" &&
+      !menuOpen
+    ) {
       return true;
     }
     const already = (reactSelectDisplayValue(combo) || "")
       .toLowerCase()
       .split(/,\s*/)
       .filter(Boolean);
+    // UKG Ultimate (apply-ukg-com-20261201T182254Z): typed "Poland" looked committed while
+    // the Country option stayed aria-selected=false — must still click.
     if (want && already.some((p) => p === want) && !menuOpen) return true;
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const readLive = () =>
+      String(
+        (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(comboEl()) : "") ||
+          (comboEl() && comboEl().value) ||
+          ""
+      )
+        .replace(/\s+/g, " ")
+        .trim();
+    // Place-shaped value (comma) means Ashby/Places already committed — stop immediately.
+    // Further parent clicks / ArrowDown+focus reopen the menu (20261210T065703Z).
+    const placeCommitted = () => {
+      if (comboboxValueCommitted(comboEl(), desiredText)) return true;
+      const live = readLive();
+      return Boolean(live && /,/.test(live) && live.length > 5);
+    };
     const optionStillMounted = () =>
       Boolean(clickEl.isConnected && document.body && document.body.contains(clickEl));
     const mouseOpts = { bubbles: true, cancelable: true, view: window, button: 0 };
+    // Click the option row first; only then one wrapper. Do NOT walk many parents — after a
+    // successful Ashby pick the portal is gone and later clicks land on the input and reopen it.
     const clickTargets = [];
     const pushTarget = (node) => {
       if (node && node instanceof HTMLElement && !clickTargets.includes(node)) clickTargets.push(node);
     };
     pushTarget(clickEl);
-    let parent = clickEl.parentElement;
-    for (let i = 0; i < 3 && parent; i += 1) {
-      pushTarget(parent);
-      parent = parent.parentElement;
-    }
-    pushTarget(match);
+    if (clickEl.parentElement) pushTarget(clickEl.parentElement);
+    if (match && match !== clickEl) pushTarget(match);
     for (const target of clickTargets) {
+      if (placeCommitted() && !optionStillMounted()) return true;
+      if (placeCommitted() && comboEl() && comboEl().getAttribute("aria-expanded") !== "true") {
+        return true;
+      }
       try {
-        if (target.scrollIntoView) target.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        if (target.scrollIntoView) target.scrollIntoView({ block: "nearest", behavior: "auto" });
       } catch {
         /* ignore */
       }
-      await sleep(80);
+      await sleep(40);
       try {
         target.dispatchEvent(new MouseEvent("mouseenter", mouseOpts));
         target.dispatchEvent(new MouseEvent("mouseover", mouseOpts));
-      } catch {
-        /* ignore */
-      }
-      await sleep(50);
-      try {
         target.dispatchEvent(new MouseEvent("mousedown", mouseOpts));
         target.dispatchEvent(new MouseEvent("mouseup", mouseOpts));
         target.click();
       } catch {
         /* ignore */
       }
-      await sleep(200);
-      if (comboboxValueCommitted(comboEl(), desiredText)) return true;
+      await sleep(180);
+      if (placeCommitted()) return true;
       if (!optionStillMounted()) {
-        await sleep(250);
-        if (comboboxValueCommitted(comboEl(), desiredText)) return true;
-        const live = String(
-          (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(comboEl()) : "") ||
-            (comboEl() && comboEl().value) ||
-            ""
-        ).trim();
-        if (live && /,/.test(live)) return true;
+        await sleep(120);
+        if (placeCommitted()) return true;
       }
     }
+    if (placeCommitted()) return true;
     if (await trustedClick(clickEl)) {
-      await sleep(150);
+      await sleep(120);
     }
-    if (comboboxValueCommitted(comboEl(), desiredText)) return true;
-    const enterTarget = comboEl() || clickEl;
-    try {
-      if (enterTarget && enterTarget.focus) enterTarget.focus();
-      enterTarget.dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: "ArrowDown",
-          code: "ArrowDown",
-          keyCode: 40,
-          which: 40,
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-        })
-      );
-      await sleep(150);
-      for (const type of ["keydown", "keypress", "keyup"]) {
+    if (placeCommitted()) return true;
+    // ArrowDown+Enter only when still open and not yet place-committed — focusing the input
+    // after a good pick reopens Ashby's listbox (20261210T065703Z).
+    if (comboEl() && comboEl().getAttribute("aria-expanded") === "true" && !placeCommitted()) {
+      const enterTarget = comboEl() || clickEl;
+      try {
+        if (enterTarget && enterTarget.focus) enterTarget.focus();
         enterTarget.dispatchEvent(
-          new KeyboardEvent(type, {
-            key: "Enter",
-            code: "Enter",
-            keyCode: 13,
-            which: 13,
+          new KeyboardEvent("keydown", {
+            key: "ArrowDown",
+            code: "ArrowDown",
+            keyCode: 40,
+            which: 40,
             bubbles: true,
             cancelable: true,
             composed: true,
           })
         );
+        await sleep(100);
+        for (const type of ["keydown", "keypress", "keyup"]) {
+          enterTarget.dispatchEvent(
+            new KeyboardEvent(type, {
+              key: "Enter",
+              code: "Enter",
+              keyCode: 13,
+              which: 13,
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+            })
+          );
+        }
+        await sleep(180);
+      } catch {
+        /* ignore */
       }
-      await sleep(200);
-    } catch {
-      /* ignore */
     }
-    if (comboboxValueCommitted(comboEl(), desiredText)) return true;
-    if (!optionStillMounted()) {
-      const live = String(
-        (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(comboEl()) : "") ||
-          (comboEl() && comboEl().value) ||
-          ""
-      ).trim();
-      if (live && /,/.test(live)) return true;
-    }
-    return false;
+    return placeCommitted();
   }
 
   // SAP SuccessFactors RCM paginated picklists (`rcmpaginatedselectinput` inside
@@ -15556,6 +15660,17 @@ async function fillGeneratedAnswersInPage(answers) {
       } catch {
         /* ignore */
       }
+      // Close a leftover open listbox without clearing the committed place.
+      if (element.getAttribute("aria-expanded") === "true") {
+        const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
+        element.dispatchEvent(new KeyboardEvent("keydown", esc));
+        element.dispatchEvent(new KeyboardEvent("keyup", esc));
+        try {
+          element.blur();
+        } catch {
+          /* ignore */
+        }
+      }
       return true;
     }
 
@@ -15707,6 +15822,16 @@ async function fillGeneratedAnswersInPage(answers) {
     };
     const pressEnterOnInput = async () => {
       try {
+        // If a place is already committed, do not focus/ArrowDown — that reopens Ashby's
+        // listbox on the filled value (20261210T065703Z).
+        const liveNow = String(element.value || reactSelectDisplayValue(element) || "").trim();
+        if (ashbyLoc && /,/.test(liveNow) && liveNow.length > 5) {
+          const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
+          element.dispatchEvent(new KeyboardEvent("keydown", esc));
+          element.dispatchEvent(new KeyboardEvent("keyup", esc));
+          element.blur();
+          return;
+        }
         element.focus();
         if (ashbyLoc) {
           element.dispatchEvent(
@@ -15880,12 +16005,76 @@ async function fillGeneratedAnswersInPage(answers) {
     if (ok) {
       try {
         element.setAttribute("data-af-places-committed", "1");
-        element.blur();
       } catch {
         /* ignore */
       }
-      if (ashbyLoc) await sleep(400);
-      if (!ashbyLoc) await dismissOpenGreenhouseComboboxes(element);
+      if (ashbyLoc) {
+        // Ashby floating-ui reopens if the input keeps focus after a pick (20261210T065703Z:
+        // SUCCESS expanded=false then dropdown open again with committed=1). Escape + blur +
+        // move focus to the next field; never leave the location combobox focused.
+        const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
+        for (let dismissTry = 0; dismissTry < 4; dismissTry += 1) {
+          try {
+            element.dispatchEvent(new KeyboardEvent("keydown", esc));
+            element.dispatchEvent(new KeyboardEvent("keyup", esc));
+            element.blur();
+          } catch {
+            /* ignore */
+          }
+          await sleep(80);
+          if (element.getAttribute("aria-expanded") !== "true") break;
+          try {
+            const fieldEntry =
+              element.closest &&
+              element.closest(".ashby-application-form-field-entry, [data-field-path]");
+            const nextEntry = fieldEntry && fieldEntry.nextElementSibling;
+            const nextFocus =
+              (nextEntry &&
+                nextEntry.querySelector &&
+                nextEntry.querySelector(
+                  'button, input:not([type="hidden"]), textarea, [role="combobox"]'
+                )) ||
+              null;
+            if (nextFocus && nextFocus.focus) nextFocus.focus();
+            else if (document.body && document.body.tabIndex >= -1) {
+              try {
+                document.body.tabIndex = -1;
+              } catch {
+                /* ignore */
+              }
+              document.body.focus();
+            }
+            document.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+            document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+          } catch {
+            /* ignore */
+          }
+          await sleep(80);
+        }
+        try {
+          element.blur();
+        } catch {
+          /* ignore */
+        }
+        await sleep(120);
+        if (element.getAttribute("aria-expanded") === "true") {
+          log("5b WARN menu still open after dismiss — forcing Escape");
+          element.dispatchEvent(new KeyboardEvent("keydown", esc));
+          element.dispatchEvent(new KeyboardEvent("keyup", esc));
+          try {
+            element.blur();
+          } catch {
+            /* ignore */
+          }
+        }
+      } else {
+        try {
+          element.blur();
+        } catch {
+          /* ignore */
+        }
+        await dismissOpenGreenhouseComboboxes(element);
+      }
     } else {
       const esc = { key: "Escape", code: "Escape", bubbles: true, cancelable: true };
       element.dispatchEvent(new KeyboardEvent("keydown", esc));
@@ -16100,6 +16289,15 @@ async function fillGeneratedAnswersInPage(answers) {
             comboboxFieldLabel(element) || ""
           ));
       if (earlyPlaces) {
+        if (
+          element.getAttribute &&
+          element.getAttribute("data-af-places-committed") === "1" &&
+          ((typeof locationFieldAlreadyFilled === "function" &&
+            locationFieldAlreadyFilled(element, desiredText)) ||
+            /,/.test(String(displayAtStart || element.value || "")))
+        ) {
+          return true;
+        }
         return await fillGreenhouseLocationPlaces(element, desiredText, comboboxOpenTarget(element));
       }
     }
