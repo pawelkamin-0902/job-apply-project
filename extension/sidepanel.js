@@ -8250,14 +8250,25 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       log("abort - empty query");
       return false;
     }
+    const readLive = () =>
+      String(reactSelectDisplayValue(element) || element.value || "")
+        .replace(/\s+/g, " ")
+        .trim();
     // Match profile "Warsaw, Poland" OR city "Warsaw" against Places "Warsaw, Masovian…".
+    // Also honor data-af-places-committed so GPT/second passes never reopen (20261210T062547Z).
     if (
+      element.getAttribute("data-af-places-committed") === "1" ||
       comboboxValueCommitted(element, desiredRaw) ||
       comboboxValueCommitted(element, query) ||
-      locationPlacesDisplayMatches(reactSelectDisplayValue(element), desiredRaw) ||
-      locationPlacesDisplayMatches(reactSelectDisplayValue(element), query)
+      locationPlacesDisplayMatches(readLive(), desiredRaw) ||
+      locationPlacesDisplayMatches(readLive(), query)
     ) {
       log("already committed");
+      try {
+        element.setAttribute("data-af-places-committed", "1");
+      } catch {
+        /* ignore */
+      }
       return true;
     }
 
@@ -8340,22 +8351,35 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       return false;
     };
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const ashbyLoc = typeof isAshbyLocationField === "function" && isAshbyLocationField(element);
 
-    log("1 open");
-    const toggle = controlEl || comboboxOpenTarget(element) || element;
-    try {
-      element.focus();
-    } catch {
-      /* ignore */
-    }
-    simulateClick(toggle);
-    await sleep(220);
-    if (element.getAttribute("aria-expanded") !== "true") {
-      log("1b not expanded - click again");
+    // Ashby autocomplete opens on typing, not on click — click/open/click again reopens an
+    // empty menu after a good pick (20261210T062547Z: SUCCESS then value="" expanded=true).
+    if (ashbyLoc) {
+      log("1 ashby focus (no open-click)");
+      try {
+        element.focus();
+      } catch {
+        /* ignore */
+      }
+      await sleep(80);
+    } else {
+      log("1 open");
+      const toggle = controlEl || comboboxOpenTarget(element) || element;
+      try {
+        element.focus();
+      } catch {
+        /* ignore */
+      }
       simulateClick(toggle);
-      await sleep(280);
+      await sleep(220);
+      if (element.getAttribute("aria-expanded") !== "true") {
+        log("1b not expanded - click again");
+        simulateClick(toggle);
+        await sleep(280);
+      }
+      log("1c after open");
     }
-    log("1c after open");
 
     log(`2 type "${query}" (keep focus, no blur)`);
     setComboboxFilterText(element, "", { keepFocus: true });
@@ -8448,54 +8472,50 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       return (
         locationPlacesDisplayMatches(t, pickText) ||
         locationPlacesDisplayMatches(t, query) ||
+        locationPlacesDisplayMatches(t, desiredRaw) ||
         (cityOnly && t.toLowerCase().includes(cityOnly) && /,/.test(t))
       );
     };
-    // Ashby: Enter while still on filter text commits; Enter/re-click after a real place
-    // value can reopen the dropdown and clear it (20261210T060542Z). Prefer blur when
-    // the Places label is already present.
+    // After a real Places label is in the input, NEVER Enter/re-click — that reopens Ashby
+    // and clears the value (20261210T062547Z SUCCESS → later value="" expanded=true).
     let afterPick = readDisp();
-    if (element.getAttribute("aria-expanded") === "true") {
+    if (looksLikePlacePick(afterPick)) {
+      try {
+        element.blur();
+      } catch {
+        /* ignore */
+      }
+      await sleep(ashbyLoc ? 550 : 180);
+    } else if (element.getAttribute("aria-expanded") === "true") {
+      try {
+        element.focus();
+        for (const type of ["keydown", "keyup"]) {
+          element.dispatchEvent(
+            new KeyboardEvent(type, {
+              key: "Enter",
+              code: "Enter",
+              keyCode: 13,
+              bubbles: true,
+              cancelable: true,
+            })
+          );
+        }
+      } catch {
+        /* ignore */
+      }
+      await sleep(200);
+      afterPick = readDisp();
       if (looksLikePlacePick(afterPick)) {
         try {
           element.blur();
         } catch {
           /* ignore */
         }
-        await sleep(180);
-      } else {
-        try {
-          element.focus();
-          for (const type of ["keydown", "keyup"]) {
-            element.dispatchEvent(
-              new KeyboardEvent(type, {
-                key: "Enter",
-                code: "Enter",
-                keyCode: 13,
-                bubbles: true,
-                cancelable: true,
-              })
-            );
-          }
-        } catch {
-          /* ignore */
-        }
-        await sleep(200);
+        await sleep(ashbyLoc ? 550 : 180);
+      } else if (!ashbyLoc && element.getAttribute("aria-expanded") === "true") {
+        simulateClick(match);
+        await sleep(250);
       }
-    }
-    afterPick = readDisp();
-    if (element.getAttribute("aria-expanded") === "true" && !looksLikePlacePick(afterPick)) {
-      simulateClick(match);
-      await sleep(250);
-    }
-    afterPick = readDisp();
-    if (element.getAttribute("aria-expanded") === "true" && looksLikePlacePick(afterPick)) {
-      try {
-        element.blur();
-      } catch {
-        /* ignore */
-      }
-      await sleep(120);
     }
     await sleep(120);
     const stillOpen = element.getAttribute("aria-expanded") === "true";
@@ -8503,21 +8523,21 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     const inputVal = String(element.value || "").trim();
     const cityLow = cityOnly.toLowerCase();
     const pickLow = pickText.toLowerCase();
-    // Require the menu to have closed — filter text matching the query is NOT a commit.
+    // Ashby: menu may stay expanded briefly while value is already the Places label — still OK.
     const ok =
-      !stillOpen &&
-      (comboboxValueCommitted(element, pickText) ||
-        comboboxValueCommitted(element, query) ||
-        comboboxValueCommitted(element, desiredRaw) ||
-        looksLikePlacePick(display) ||
-        looksLikePlacePick(inputVal) ||
-        (Boolean(display) &&
-          cityLow &&
-          display.toLowerCase().includes(cityLow) &&
-          display.toLowerCase() !== query.toLowerCase()) ||
-        (Boolean(inputVal) &&
-          ((pickLow && inputVal.toLowerCase() === pickLow) ||
-            (cityLow && inputVal.toLowerCase().includes(cityLow) && /,/.test(inputVal)))));
+      looksLikePlacePick(display) ||
+      looksLikePlacePick(inputVal) ||
+      (!stillOpen &&
+        (comboboxValueCommitted(element, pickText) ||
+          comboboxValueCommitted(element, query) ||
+          comboboxValueCommitted(element, desiredRaw) ||
+          (Boolean(display) &&
+            cityLow &&
+            display.toLowerCase().includes(cityLow) &&
+            display.toLowerCase() !== query.toLowerCase()) ||
+          (Boolean(inputVal) &&
+            ((pickLow && inputVal.toLowerCase() === pickLow) ||
+              (cityLow && inputVal.toLowerCase().includes(cityLow) && /,/.test(inputVal))))));
     log(
       ok
         ? `5 SUCCESS display="${display || inputVal}"`
@@ -8525,11 +8545,15 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     );
     if (ok) {
       try {
+        element.setAttribute("data-af-places-committed", "1");
         element.blur();
       } catch {
         /* ignore */
       }
-      await dismissOpenGreenhouseComboboxes(element);
+      // Extra settle so Ashby's GraphQL save finishes before the next field steals focus /
+      // before GPT tab open (20261210T062547Z cleared after SUCCESS).
+      if (ashbyLoc) await sleep(400);
+      if (!ashbyLoc) await dismissOpenGreenhouseComboboxes(element);
     } else {
       const esc = { key: "Escape", code: "Escape", bubbles: true, cancelable: true };
       element.dispatchEvent(new KeyboardEvent("keydown", esc));
@@ -8668,6 +8692,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     {
       const earlyPlaces =
         (typeof isAshbyLocationField === "function" && isAshbyLocationField(element)) ||
+        (typeof isLocationTypeaheadInput === "function" &&
+          isLocationTypeaheadInput(element) &&
+          !(typeof isAshbyFixedAutocompleteField === "function" && isAshbyFixedAutocompleteField(element))) ||
         (element.id && /^(candidate-location|_systemfield_location)$/i.test(element.id)) ||
         (element.closest &&
           element.closest(
@@ -15203,14 +15230,25 @@ async function fillGeneratedAnswersInPage(answers) {
       log("abort - empty query");
       return false;
     }
+    const readLive = () =>
+      String(reactSelectDisplayValue(element) || element.value || "")
+        .replace(/\s+/g, " ")
+        .trim();
     // Match profile "Warsaw, Poland" OR city "Warsaw" against Places "Warsaw, Masovian…".
+    // Also honor data-af-places-committed so GPT/second passes never reopen (20261210T062547Z).
     if (
+      element.getAttribute("data-af-places-committed") === "1" ||
       comboboxValueCommitted(element, desiredRaw) ||
       comboboxValueCommitted(element, query) ||
-      locationPlacesDisplayMatches(reactSelectDisplayValue(element), desiredRaw) ||
-      locationPlacesDisplayMatches(reactSelectDisplayValue(element), query)
+      locationPlacesDisplayMatches(readLive(), desiredRaw) ||
+      locationPlacesDisplayMatches(readLive(), query)
     ) {
       log("already committed");
+      try {
+        element.setAttribute("data-af-places-committed", "1");
+      } catch {
+        /* ignore */
+      }
       return true;
     }
 
@@ -15293,22 +15331,35 @@ async function fillGeneratedAnswersInPage(answers) {
       return false;
     };
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const ashbyLoc = typeof isAshbyLocationField === "function" && isAshbyLocationField(element);
 
-    log("1 open");
-    const toggle = controlEl || comboboxOpenTarget(element) || element;
-    try {
-      element.focus();
-    } catch {
-      /* ignore */
-    }
-    simulateClick(toggle);
-    await sleep(220);
-    if (element.getAttribute("aria-expanded") !== "true") {
-      log("1b not expanded - click again");
+    // Ashby autocomplete opens on typing, not on click — click/open/click again reopens an
+    // empty menu after a good pick (20261210T062547Z: SUCCESS then value="" expanded=true).
+    if (ashbyLoc) {
+      log("1 ashby focus (no open-click)");
+      try {
+        element.focus();
+      } catch {
+        /* ignore */
+      }
+      await sleep(80);
+    } else {
+      log("1 open");
+      const toggle = controlEl || comboboxOpenTarget(element) || element;
+      try {
+        element.focus();
+      } catch {
+        /* ignore */
+      }
       simulateClick(toggle);
-      await sleep(280);
+      await sleep(220);
+      if (element.getAttribute("aria-expanded") !== "true") {
+        log("1b not expanded - click again");
+        simulateClick(toggle);
+        await sleep(280);
+      }
+      log("1c after open");
     }
-    log("1c after open");
 
     log(`2 type "${query}" (keep focus, no blur)`);
     setComboboxFilterText(element, "", { keepFocus: true });
@@ -15401,54 +15452,50 @@ async function fillGeneratedAnswersInPage(answers) {
       return (
         locationPlacesDisplayMatches(t, pickText) ||
         locationPlacesDisplayMatches(t, query) ||
+        locationPlacesDisplayMatches(t, desiredRaw) ||
         (cityOnly && t.toLowerCase().includes(cityOnly) && /,/.test(t))
       );
     };
-    // Ashby: Enter while still on filter text commits; Enter/re-click after a real place
-    // value can reopen the dropdown and clear it (20261210T060542Z). Prefer blur when
-    // the Places label is already present.
+    // After a real Places label is in the input, NEVER Enter/re-click — that reopens Ashby
+    // and clears the value (20261210T062547Z SUCCESS → later value="" expanded=true).
     let afterPick = readDisp();
-    if (element.getAttribute("aria-expanded") === "true") {
+    if (looksLikePlacePick(afterPick)) {
+      try {
+        element.blur();
+      } catch {
+        /* ignore */
+      }
+      await sleep(ashbyLoc ? 550 : 180);
+    } else if (element.getAttribute("aria-expanded") === "true") {
+      try {
+        element.focus();
+        for (const type of ["keydown", "keyup"]) {
+          element.dispatchEvent(
+            new KeyboardEvent(type, {
+              key: "Enter",
+              code: "Enter",
+              keyCode: 13,
+              bubbles: true,
+              cancelable: true,
+            })
+          );
+        }
+      } catch {
+        /* ignore */
+      }
+      await sleep(200);
+      afterPick = readDisp();
       if (looksLikePlacePick(afterPick)) {
         try {
           element.blur();
         } catch {
           /* ignore */
         }
-        await sleep(180);
-      } else {
-        try {
-          element.focus();
-          for (const type of ["keydown", "keyup"]) {
-            element.dispatchEvent(
-              new KeyboardEvent(type, {
-                key: "Enter",
-                code: "Enter",
-                keyCode: 13,
-                bubbles: true,
-                cancelable: true,
-              })
-            );
-          }
-        } catch {
-          /* ignore */
-        }
-        await sleep(200);
+        await sleep(ashbyLoc ? 550 : 180);
+      } else if (!ashbyLoc && element.getAttribute("aria-expanded") === "true") {
+        simulateClick(match);
+        await sleep(250);
       }
-    }
-    afterPick = readDisp();
-    if (element.getAttribute("aria-expanded") === "true" && !looksLikePlacePick(afterPick)) {
-      simulateClick(match);
-      await sleep(250);
-    }
-    afterPick = readDisp();
-    if (element.getAttribute("aria-expanded") === "true" && looksLikePlacePick(afterPick)) {
-      try {
-        element.blur();
-      } catch {
-        /* ignore */
-      }
-      await sleep(120);
     }
     await sleep(120);
     const stillOpen = element.getAttribute("aria-expanded") === "true";
@@ -15456,21 +15503,21 @@ async function fillGeneratedAnswersInPage(answers) {
     const inputVal = String(element.value || "").trim();
     const cityLow = cityOnly.toLowerCase();
     const pickLow = pickText.toLowerCase();
-    // Require the menu to have closed — filter text matching the query is NOT a commit.
+    // Ashby: menu may stay expanded briefly while value is already the Places label — still OK.
     const ok =
-      !stillOpen &&
-      (comboboxValueCommitted(element, pickText) ||
-        comboboxValueCommitted(element, query) ||
-        comboboxValueCommitted(element, desiredRaw) ||
-        looksLikePlacePick(display) ||
-        looksLikePlacePick(inputVal) ||
-        (Boolean(display) &&
-          cityLow &&
-          display.toLowerCase().includes(cityLow) &&
-          display.toLowerCase() !== query.toLowerCase()) ||
-        (Boolean(inputVal) &&
-          ((pickLow && inputVal.toLowerCase() === pickLow) ||
-            (cityLow && inputVal.toLowerCase().includes(cityLow) && /,/.test(inputVal)))));
+      looksLikePlacePick(display) ||
+      looksLikePlacePick(inputVal) ||
+      (!stillOpen &&
+        (comboboxValueCommitted(element, pickText) ||
+          comboboxValueCommitted(element, query) ||
+          comboboxValueCommitted(element, desiredRaw) ||
+          (Boolean(display) &&
+            cityLow &&
+            display.toLowerCase().includes(cityLow) &&
+            display.toLowerCase() !== query.toLowerCase()) ||
+          (Boolean(inputVal) &&
+            ((pickLow && inputVal.toLowerCase() === pickLow) ||
+              (cityLow && inputVal.toLowerCase().includes(cityLow) && /,/.test(inputVal))))));
     log(
       ok
         ? `5 SUCCESS display="${display || inputVal}"`
@@ -15478,11 +15525,15 @@ async function fillGeneratedAnswersInPage(answers) {
     );
     if (ok) {
       try {
+        element.setAttribute("data-af-places-committed", "1");
         element.blur();
       } catch {
         /* ignore */
       }
-      await dismissOpenGreenhouseComboboxes(element);
+      // Extra settle so Ashby's GraphQL save finishes before the next field steals focus /
+      // before GPT tab open (20261210T062547Z cleared after SUCCESS).
+      if (ashbyLoc) await sleep(400);
+      if (!ashbyLoc) await dismissOpenGreenhouseComboboxes(element);
     } else {
       const esc = { key: "Escape", code: "Escape", bubbles: true, cancelable: true };
       element.dispatchEvent(new KeyboardEvent("keydown", esc));
@@ -15611,6 +15662,9 @@ async function fillGeneratedAnswersInPage(answers) {
     {
       const earlyPlaces =
         (typeof isAshbyLocationField === "function" && isAshbyLocationField(element)) ||
+        (typeof isLocationTypeaheadInput === "function" &&
+          isLocationTypeaheadInput(element) &&
+          !(typeof isAshbyFixedAutocompleteField === "function" && isAshbyFixedAutocompleteField(element))) ||
         (element.id && /^(candidate-location|_systemfield_location)$/i.test(element.id)) ||
         (element.closest &&
           element.closest(
@@ -16698,6 +16752,29 @@ async function fillGeneratedAnswersInPage(answers) {
         console.info(`[Auto Fill][coerce] "${label}" "${value}" -> "${coerced}"`);
       }
       value = coerced;
+    }
+    // Never reopen Ashby/Places location after a good pick — GPT second pass / focus return
+    // used to clear Masovian (20261210T062547Z).
+    if (typeof isLocationTypeaheadInput === "function" && isLocationTypeaheadInput(el)) {
+      const live = String(
+        (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(el) : "") ||
+          el.value ||
+          ""
+      )
+        .replace(/\s+/g, " ")
+        .trim();
+      const placeOk =
+        el.getAttribute("data-af-places-committed") === "1" ||
+        (live &&
+          /,/.test(live) &&
+          (typeof locationPlacesDisplayMatches !== "function" ||
+            locationPlacesDisplayMatches(live, value) ||
+            locationPlacesDisplayMatches(live, String(value || "").split(",")[0])));
+      if (placeOk && live) {
+        console.info(`[Auto Fill][gpt-fill] skip location already set "${live}"`);
+        count++;
+        continue;
+      }
     }
     const fieldLabel = label || (el.getAttribute && el.getAttribute("data-af-label")) || "";
     if (

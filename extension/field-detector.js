@@ -2058,7 +2058,14 @@ function isAshbyLocationField(element) {
   const entry = element.closest("[data-field-path]");
   const path = (entry && entry.getAttribute("data-field-path")) || "";
   if (/_systemfield_location/i.test(path)) return true;
-  return /^location\b/i.test(ashbyFieldQuestionLabel(element));
+  if (element.id && /^_?systemfield_location$/i.test(element.id)) return true;
+  const q = ashbyFieldQuestionLabel(element);
+  if (/^location\b/i.test(q)) return true;
+  // Open Home Foundation etc.: "Where are you located?" (20261210T062547Z).
+  if (/where (are|do) you (located|live|reside)|current (city|location)|city,? country/i.test(q)) {
+    return true;
+  }
+  return false;
 }
 
 // Ashby custom-question autocomplete with a chevron toggle is a FIXED filtered list (countries,
