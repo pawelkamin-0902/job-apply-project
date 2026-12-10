@@ -8378,13 +8378,25 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       } catch {
         /* ignore */
       }
-      // Close a leftover open listbox without clearing the committed place.
+      // Never Escape on Ashby after a place commit — Escape clears the value and reopens
+      // an empty listbox (20261210T070807Z: SUCCESS Masovian → value="" + dropdown open).
       if (element.getAttribute("aria-expanded") === "true") {
-        const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
-        element.dispatchEvent(new KeyboardEvent("keydown", esc));
-        element.dispatchEvent(new KeyboardEvent("keyup", esc));
         try {
           element.blur();
+        } catch {
+          /* ignore */
+        }
+        try {
+          const fieldEntry =
+            element.closest &&
+            element.closest(".ashby-application-form-field-entry, [data-field-path]");
+          const nextEntry = fieldEntry && fieldEntry.nextElementSibling;
+          const nextFocus =
+            (nextEntry &&
+              nextEntry.querySelector &&
+              nextEntry.querySelector('button, input:not([type="hidden"]), textarea')) ||
+            null;
+          if (nextFocus && nextFocus.focus) nextFocus.focus();
         } catch {
           /* ignore */
         }
@@ -8552,14 +8564,15 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     };
     const pressEnterOnInput = async () => {
       try {
-        // If a place is already committed, do not focus/ArrowDown — that reopens Ashby's
-        // listbox on the filled value (20261210T065703Z).
+        // If a place is already committed, do not focus/ArrowDown/Escape — Escape clears
+        // Ashby's committed place (20261210T070807Z).
         const liveNow = String(element.value || reactSelectDisplayValue(element) || "").trim();
         if (ashbyLoc && /,/.test(liveNow) && liveNow.length > 5) {
-          const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
-          element.dispatchEvent(new KeyboardEvent("keydown", esc));
-          element.dispatchEvent(new KeyboardEvent("keyup", esc));
-          element.blur();
+          try {
+            element.blur();
+          } catch {
+            /* ignore */
+          }
           return;
         }
         element.focus();
@@ -8795,20 +8808,15 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         /* ignore */
       }
       if (ashbyLoc) {
-        // Ashby floating-ui reopens if the input keeps focus after a pick (20261210T065703Z:
-        // SUCCESS expanded=false then dropdown open again with committed=1). Escape + blur +
-        // move focus to the next field; never leave the location combobox focused.
-        const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
-        for (let dismissTry = 0; dismissTry < 4; dismissTry += 1) {
+        // After a good Places pick: blur + move focus away. NEVER Escape — on Ashby Escape
+        // clears the committed value back to placeholder and leaves the list open
+        // (20261210T070807Z: SUCCESS Masovian → Start typing… + dropdown).
+        const moveFocusAway = () => {
           try {
-            element.dispatchEvent(new KeyboardEvent("keydown", esc));
-            element.dispatchEvent(new KeyboardEvent("keyup", esc));
             element.blur();
           } catch {
             /* ignore */
           }
-          await sleep(80);
-          if (element.getAttribute("aria-expanded") !== "true") break;
           try {
             const fieldEntry =
               element.closest &&
@@ -8818,40 +8826,58 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
               (nextEntry &&
                 nextEntry.querySelector &&
                 nextEntry.querySelector(
-                  'button, input:not([type="hidden"]), textarea, [role="combobox"]'
+                  'button, input:not([type="hidden"]), textarea'
                 )) ||
               null;
-            if (nextFocus && nextFocus.focus) nextFocus.focus();
-            else if (document.body && document.body.tabIndex >= -1) {
-              try {
-                document.body.tabIndex = -1;
-              } catch {
-                /* ignore */
-              }
-              document.body.focus();
+            if (nextFocus && nextFocus.focus) {
+              nextFocus.focus();
+              return;
             }
-            document.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
-            document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
           } catch {
             /* ignore */
           }
-          await sleep(80);
-        }
-        try {
-          element.blur();
-        } catch {
-          /* ignore */
-        }
+          try {
+            if (document.body) {
+              document.body.tabIndex = -1;
+              document.body.focus();
+            }
+          } catch {
+            /* ignore */
+          }
+        };
+        moveFocusAway();
         await sleep(120);
+        // If still expanded, outside-click the next control — still no Escape.
         if (element.getAttribute("aria-expanded") === "true") {
-          log("5b WARN menu still open after dismiss — forcing Escape");
-          element.dispatchEvent(new KeyboardEvent("keydown", esc));
-          element.dispatchEvent(new KeyboardEvent("keyup", esc));
+          log("5b menu still open — outside click (no Escape)");
+          moveFocusAway();
+          try {
+            const fieldEntry =
+              element.closest &&
+              element.closest(".ashby-application-form-field-entry, [data-field-path]");
+            const nextEntry = fieldEntry && fieldEntry.nextElementSibling;
+            const nextFocus =
+              (nextEntry &&
+                nextEntry.querySelector &&
+                nextEntry.querySelector("button, input:not([type=\"hidden\"]), textarea")) ||
+              null;
+            if (nextFocus && typeof simulateClick === "function") simulateClick(nextFocus);
+            else if (nextFocus) nextFocus.click();
+          } catch {
+            /* ignore */
+          }
+          await sleep(100);
           try {
             element.blur();
           } catch {
             /* ignore */
           }
+        }
+        const still = String(element.value || "").trim();
+        if (!still || !/,/.test(still)) {
+          log(`5c WARN value lost after dismiss input="${still}"`);
+        } else {
+          log(`5c settled input="${still}" expanded=${element.getAttribute("aria-expanded")}`);
         }
       } else {
         try {
@@ -15728,13 +15754,25 @@ async function fillGeneratedAnswersInPage(answers) {
       } catch {
         /* ignore */
       }
-      // Close a leftover open listbox without clearing the committed place.
+      // Never Escape on Ashby after a place commit — Escape clears the value and reopens
+      // an empty listbox (20261210T070807Z: SUCCESS Masovian → value="" + dropdown open).
       if (element.getAttribute("aria-expanded") === "true") {
-        const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
-        element.dispatchEvent(new KeyboardEvent("keydown", esc));
-        element.dispatchEvent(new KeyboardEvent("keyup", esc));
         try {
           element.blur();
+        } catch {
+          /* ignore */
+        }
+        try {
+          const fieldEntry =
+            element.closest &&
+            element.closest(".ashby-application-form-field-entry, [data-field-path]");
+          const nextEntry = fieldEntry && fieldEntry.nextElementSibling;
+          const nextFocus =
+            (nextEntry &&
+              nextEntry.querySelector &&
+              nextEntry.querySelector('button, input:not([type="hidden"]), textarea')) ||
+            null;
+          if (nextFocus && nextFocus.focus) nextFocus.focus();
         } catch {
           /* ignore */
         }
@@ -15902,14 +15940,15 @@ async function fillGeneratedAnswersInPage(answers) {
     };
     const pressEnterOnInput = async () => {
       try {
-        // If a place is already committed, do not focus/ArrowDown — that reopens Ashby's
-        // listbox on the filled value (20261210T065703Z).
+        // If a place is already committed, do not focus/ArrowDown/Escape — Escape clears
+        // Ashby's committed place (20261210T070807Z).
         const liveNow = String(element.value || reactSelectDisplayValue(element) || "").trim();
         if (ashbyLoc && /,/.test(liveNow) && liveNow.length > 5) {
-          const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
-          element.dispatchEvent(new KeyboardEvent("keydown", esc));
-          element.dispatchEvent(new KeyboardEvent("keyup", esc));
-          element.blur();
+          try {
+            element.blur();
+          } catch {
+            /* ignore */
+          }
           return;
         }
         element.focus();
@@ -16145,20 +16184,15 @@ async function fillGeneratedAnswersInPage(answers) {
         /* ignore */
       }
       if (ashbyLoc) {
-        // Ashby floating-ui reopens if the input keeps focus after a pick (20261210T065703Z:
-        // SUCCESS expanded=false then dropdown open again with committed=1). Escape + blur +
-        // move focus to the next field; never leave the location combobox focused.
-        const esc = { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true };
-        for (let dismissTry = 0; dismissTry < 4; dismissTry += 1) {
+        // After a good Places pick: blur + move focus away. NEVER Escape — on Ashby Escape
+        // clears the committed value back to placeholder and leaves the list open
+        // (20261210T070807Z: SUCCESS Masovian → Start typing… + dropdown).
+        const moveFocusAway = () => {
           try {
-            element.dispatchEvent(new KeyboardEvent("keydown", esc));
-            element.dispatchEvent(new KeyboardEvent("keyup", esc));
             element.blur();
           } catch {
             /* ignore */
           }
-          await sleep(80);
-          if (element.getAttribute("aria-expanded") !== "true") break;
           try {
             const fieldEntry =
               element.closest &&
@@ -16168,40 +16202,58 @@ async function fillGeneratedAnswersInPage(answers) {
               (nextEntry &&
                 nextEntry.querySelector &&
                 nextEntry.querySelector(
-                  'button, input:not([type="hidden"]), textarea, [role="combobox"]'
+                  'button, input:not([type="hidden"]), textarea'
                 )) ||
               null;
-            if (nextFocus && nextFocus.focus) nextFocus.focus();
-            else if (document.body && document.body.tabIndex >= -1) {
-              try {
-                document.body.tabIndex = -1;
-              } catch {
-                /* ignore */
-              }
-              document.body.focus();
+            if (nextFocus && nextFocus.focus) {
+              nextFocus.focus();
+              return;
             }
-            document.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
-            document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
           } catch {
             /* ignore */
           }
-          await sleep(80);
-        }
-        try {
-          element.blur();
-        } catch {
-          /* ignore */
-        }
+          try {
+            if (document.body) {
+              document.body.tabIndex = -1;
+              document.body.focus();
+            }
+          } catch {
+            /* ignore */
+          }
+        };
+        moveFocusAway();
         await sleep(120);
+        // If still expanded, outside-click the next control — still no Escape.
         if (element.getAttribute("aria-expanded") === "true") {
-          log("5b WARN menu still open after dismiss — forcing Escape");
-          element.dispatchEvent(new KeyboardEvent("keydown", esc));
-          element.dispatchEvent(new KeyboardEvent("keyup", esc));
+          log("5b menu still open — outside click (no Escape)");
+          moveFocusAway();
+          try {
+            const fieldEntry =
+              element.closest &&
+              element.closest(".ashby-application-form-field-entry, [data-field-path]");
+            const nextEntry = fieldEntry && fieldEntry.nextElementSibling;
+            const nextFocus =
+              (nextEntry &&
+                nextEntry.querySelector &&
+                nextEntry.querySelector("button, input:not([type=\"hidden\"]), textarea")) ||
+              null;
+            if (nextFocus && typeof simulateClick === "function") simulateClick(nextFocus);
+            else if (nextFocus) nextFocus.click();
+          } catch {
+            /* ignore */
+          }
+          await sleep(100);
           try {
             element.blur();
           } catch {
             /* ignore */
           }
+        }
+        const still = String(element.value || "").trim();
+        if (!still || !/,/.test(still)) {
+          log(`5c WARN value lost after dismiss input="${still}"`);
+        } else {
+          log(`5c settled input="${still}" expanded=${element.getAttribute("aria-expanded")}`);
         }
       } else {
         try {
