@@ -65,42 +65,12 @@ chrome.tabs.onCreated.addListener((tab) => {
 // next time it's actually switched to, instead of all of them being swept eagerly at once.
 chrome.tabs.onActivated.addListener(({ tabId }) => makeSidePanelPerTab(tabId));
 
-// CDP trusted click — used only for gpt-auto Send on chatgpt.com (see runChatGptPrompt /
-// trustedClickTab). Auto Fill uses synthetic clicks only so the job tab never shows the
-// "Chrome is being controlled by automated test software" debugger banner.
+// TRUSTED_CLICK is retired — chrome.debugger flashes the yellow automation banner on the
+// tab. gpt-auto Send uses synthetic clicks via chrome.scripting (trustedClickTab). Keep the
+// handler as a soft no-op so older extension pages do not throw.
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || message.type !== "TRUSTED_CLICK") return false;
-  const tabId = message.tabId !== undefined ? message.tabId : sender.tab && sender.tab.id;
-  if (tabId === undefined) {
-    sendResponse({ ok: false, error: "No tab id for TRUSTED_CLICK." });
-    return true;
-  }
-  (async () => {
-    let attached = false;
-    try {
-      const timeout = new Promise((_, reject) =>
-        setTimeout(
-          () => reject(new Error("chrome.debugger.attach timed out (concurrent debugger-session limit?)")),
-          4000
-        )
-      );
-      await Promise.race([chrome.debugger.attach({ tabId }, "1.3"), timeout]);
-      attached = true;
-      try {
-        const clickArgs = { x: message.x, y: message.y, button: "left", clickCount: 1 };
-        await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", { type: "mousePressed", ...clickArgs });
-        await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", { type: "mouseReleased", ...clickArgs });
-      } finally {
-        await chrome.debugger.detach({ tabId });
-      }
-      sendResponse({ ok: true });
-    } catch (err) {
-      if (!attached) {
-        chrome.debugger.detach({ tabId }).catch(() => {});
-      }
-      sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
-    }
-  })();
+  sendResponse({ ok: false, error: "TRUSTED_CLICK disabled (no chrome.debugger)." });
   return true;
 });
 
