@@ -5861,6 +5861,8 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     // once excluded from the phone pattern above, would otherwise fall through and get filled
     // with "Poland" (the residence country) instead of being left for the dial-code picker.
     { re: /^country\b(?!.*\b(phone|code|dial)\b)/i, get: (p) => p.contact.country },
+    // Manatal "Nationality" (www-careers-page-com-20261210T172905Z) — use residence country.
+    { re: /^nationality\b/i, get: (p) => (p.contact && p.contact.country) || null },
     { re: /country of residence|current country of residence/i, get: (p) => p.contact.country },
     { re: /what country are you currently based|country you(?:'re| are) currently based in/i, get: (p) => p.contact.country },
     // Country-of-work wording (Ashby et al.) — any "country … work/job/role" ask maps to
@@ -19045,6 +19047,8 @@ function captureSampleInPage(profile, qaBank) {
     // once excluded from the phone pattern above, would otherwise fall through and get filled
     // with "Poland" (the residence country) instead of being left for the dial-code picker.
     { re: /^country\b(?!.*\b(phone|code|dial)\b)/i, get: (p) => p.contact.country },
+    // Manatal "Nationality" (www-careers-page-com-20261210T172905Z) — use residence country.
+    { re: /^nationality\b/i, get: (p) => (p.contact && p.contact.country) || null },
     { re: /country of residence|current country of residence/i, get: (p) => p.contact.country },
     { re: /what country are you currently based|country you(?:'re| are) currently based in/i, get: (p) => p.contact.country },
     // Country-of-work wording (Ashby et al.) — any "country … work/job/role" ask maps to
