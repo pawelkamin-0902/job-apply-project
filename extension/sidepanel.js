@@ -226,6 +226,39 @@ function installMainWorldTomSelectBridge() {
   });
 }
 
+// Manatal/select2 (careers-page.com) lives in the page (MAIN) world — isolated injects cannot
+// see window.jQuery, so .val().trigger("change") never ran and chips cleared / GPT selects
+// stayed empty (www-careers-page-com-20261210T195503Z).
+function installMainWorldSelect2Bridge() {
+  if (window.__afSelect2Bridge) return;
+  window.__afSelect2Bridge = true;
+  window.addEventListener("message", (ev) => {
+    if (!ev || !ev.data || ev.data.source !== "__af_select2") return;
+    const { token, selectId, values, multiple } = ev.data;
+    let ok = false;
+    try {
+      const el =
+        (selectId && document.getElementById(selectId)) ||
+        (ev.data.selector && document.querySelector(ev.data.selector)) ||
+        null;
+      const $ = window.jQuery || window.$;
+      if (el && $ && $.fn && $(el).length) {
+        const vals = Array.isArray(values) ? values.map(String) : [];
+        if (multiple) $(el).val(vals).trigger("change");
+        else $(el).val(vals.length ? vals[0] : null).trigger("change");
+        ok = true;
+      } else if (el) {
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    window.postMessage({ type: token, ok }, "*");
+  });
+}
+
 async function injectPageScripts(tabId, { applicationOnly = false } = {}) {
   const target = await scriptTarget(tabId, { applicationOnly });
   // console-capture → field-detector → autofill-widgets (shared async typeahead / Workday ready)
@@ -242,6 +275,11 @@ async function injectPageScripts(tabId, { applicationOnly = false } = {}) {
       world: "MAIN",
       func: installMainWorldTomSelectBridge,
     });
+    await chrome.scripting.executeScript({
+      target,
+      world: "MAIN",
+      func: installMainWorldSelect2Bridge,
+    });
   } catch (err) {
     if (applicationOnly && target.frameIds) {
       const fallback = { tabId, allFrames: true };
@@ -253,6 +291,11 @@ async function injectPageScripts(tabId, { applicationOnly = false } = {}) {
           target: fallback,
           world: "MAIN",
           func: installMainWorldTomSelectBridge,
+        });
+        await chrome.scripting.executeScript({
+          target: fallback,
+          world: "MAIN",
+          func: installMainWorldSelect2Bridge,
         });
       } catch {
         /* MAIN bridge optional */
@@ -5079,6 +5122,7 @@ function bambooCountryFillInPage(countryName, tabId) {
 }
 
 async function runAutofillInPage(profile, qaBank, options = {}) {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const onlyPhoneCountry = Boolean(options && options.onlyPhoneCountry);
   const autofillTabId = options && options.autofillTabId;
   let bambooCountryPrefilled = Boolean(options && options.bambooCountryPrefilled);
@@ -6770,20 +6814,43 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
   }
 
   // Manatal/select2 (and plain <select multiple>): keep the hidden <select> and the chip UI
-  // in sync. A bare change event is often not enough once select2 has replaced the control
-  // (www-careers-page-com-20261210T172905Z tech stack showed only one chip after GPT "Python").
+  // in sync. Isolated-world injects cannot see page jQuery — post to MAIN select2 bridge
+  // (www-careers-page-com-20261210T195503Z: tech chips / GPT selects did not stick).
   function syncNativeSelectUi(select) {
     if (!select) return;
+    const vals = [...select.options].filter((o) => o.selected).map((o) => o.value);
     try {
       const $ = window.jQuery || window.$;
       if ($ && $.fn && $(select).length) {
-        const vals = [...select.options].filter((o) => o.selected).map((o) => o.value);
         if (select.multiple) $(select).val(vals).trigger("change");
         else $(select).val(vals[0] != null ? vals[0] : null).trigger("change");
         return;
       }
     } catch {
-      /* fall through */
+      /* fall through to MAIN bridge */
+    }
+    try {
+      const token = `__af_s2_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const selectId = select.id || "";
+      const selector =
+        selectId
+          ? ""
+          : select.name
+            ? `select[name="${CSS.escape(select.name)}"]`
+            : "";
+      window.postMessage(
+        {
+          source: "__af_select2",
+          token,
+          selectId,
+          selector,
+          values: vals,
+          multiple: Boolean(select.multiple),
+        },
+        "*"
+      );
+    } catch {
+      /* ignore */
     }
     select.dispatchEvent(new Event("input", { bubbles: true }));
     select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -6800,6 +6867,34 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
   function setSelectValue(select, value) {
     const options = [...select.options];
     const optionTexts = options.map((o) => cleanedText(o)).filter((t) => t && !isGenericSelectPlaceholder(t));
+    // Prefer an already-exact CEFR/option label over synonym remapping (C1 must not become C2).
+    const remapCefrIfNeeded = (desired) => {
+      const raw = String(desired || "").trim();
+      if (!raw) return raw;
+      if (optionTexts.some((t) => t.toLowerCase() === raw.toLowerCase())) return raw;
+      if (
+        !(
+          optionTexts.some((t) => /\bA1\b/i.test(t) || /\bC1\b/i.test(t)) &&
+          /fluent|native|proficient|advanced|c1|c2|mastery/i.test(raw.toLowerCase())
+        )
+      ) {
+        return raw;
+      }
+      // Explicit C1/C2 in the answer → that level; otherwise map fluent/advanced synonyms.
+      if (/\bC1\b/i.test(raw)) {
+        return optionTexts.find((t) => /\bC1\b/i.test(t)) || raw;
+      }
+      if (/\bC2\b/i.test(raw)) {
+        return optionTexts.find((t) => /\bC2\b/i.test(t)) || raw;
+      }
+      return (
+        optionTexts.find((t) => /\bC2\b/i.test(t) && /mastery|proficient/i.test(t)) ||
+        optionTexts.find((t) => /\bC1\b/i.test(t)) ||
+        optionTexts.find((t) => /advanced/i.test(t)) ||
+        optionTexts.find((t) => /upper intermediate/i.test(t)) ||
+        raw
+      );
+    };
     // Multi-select: accept an array or "Java, Python, React" and select EVERY match
     // (www-careers-page-com-20261210T172905Z — GPT returned only "Python").
     const desiredParts = Array.isArray(value)
@@ -6813,17 +6908,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     if (select.multiple && desiredParts.length) {
       const matched = new Set();
       for (let desired of desiredParts) {
-        if (
-          optionTexts.some((t) => /\bA1\b/i.test(t) || /\bC1\b/i.test(t)) &&
-          /fluent|native|proficient|advanced|c1|c2|mastery/i.test(desired.toLowerCase())
-        ) {
-          const cefr =
-            optionTexts.find((t) => /\bC2\b/i.test(t) && /mastery|proficient/i.test(t)) ||
-            optionTexts.find((t) => /\bC1\b/i.test(t)) ||
-            optionTexts.find((t) => /advanced/i.test(t)) ||
-            optionTexts.find((t) => /upper intermediate/i.test(t));
-          if (cefr) desired = cefr;
-        }
+        desired = remapCefrIfNeeded(desired);
         const target = desired.toLowerCase();
         let hits = options.filter((o) => cleanedText(o).toLowerCase() === target);
         if (!hits.length) {
@@ -6848,16 +6933,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     let desired = String(value || "").trim();
     // QA bank often stores plain "Fluent"/"Advanced" while Personio/Ashby use CEFR labels
     // ("C1 - Advanced", "B2 - Upper Intermediate", …) — map common synonyms before matching.
+    desired = remapCefrIfNeeded(desired);
     if (
-      optionTexts.some((t) => /\bA1\b/i.test(t) || /\bC1\b/i.test(t)) &&
-      /fluent|native|proficient|advanced|c1|c2|mastery/i.test(desired.toLowerCase())
+      optionTexts.some((t) => t.toLowerCase() === desired.toLowerCase())
     ) {
-      const cefr =
-        optionTexts.find((t) => /\bC2\b/i.test(t) && /mastery|proficient/i.test(t)) ||
-        optionTexts.find((t) => /\bC1\b/i.test(t)) ||
-        optionTexts.find((t) => /advanced/i.test(t)) ||
-        optionTexts.find((t) => /upper intermediate/i.test(t));
-      if (cefr) desired = cefr;
+      /* exact already */
     } else if (
       optionTexts.some((t) => /\bB1\b/i.test(t)) &&
       /\bintermediate\b/i.test(desired.toLowerCase()) &&
@@ -12505,7 +12585,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     return { tokens: out, blob };
   }
 
-  function optionMatchesProfileSkill(optionLabel, skillCtx) {
+  function optionMatchesProfileSkill(optionLabel, skillCtx, { strictTokensOnly = false } = {}) {
     const opt = String(optionLabel || "")
       .replace(/\s+/g, " ")
       .trim();
@@ -12520,34 +12600,68 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       /\baws\b/.test(skillCtx.blob);
     // Profile lists bare "AWS" while Workable options are "Amazon S3" / "AWS Glue" / …
     if (hasAws && /^(amazon|aws)\b/i.test(optCore)) return true;
+    const normSkill = (s) =>
+      String(s || "")
+        .toLowerCase()
+        .replace(/\.js\b/g, "js")
+        .replace(/[^a-z0-9+#.]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
     for (const sk of skillCtx.tokens) {
       const skLow = sk.toLowerCase();
-      if (optLow === skLow || optCore === skLow) return true;
-      if (optLow.includes(skLow) || skLow.includes(optCore)) return true;
+      const skNorm = normSkill(sk);
+      const optNorm = normSkill(optCore);
+      if (!skNorm) continue;
+      if (optLow === skLow || optCore === skLow || optNorm === skNorm) return true;
+      // Whole-skill containment only — not "engine" inside "Software Engineer"
+      // (www-careers-page-com-20261210T195503Z picked Unreal Engine / SET via title "Engineer").
+      if (skNorm.length >= 2 && (optNorm === skNorm || optNorm.split(" ").includes(skNorm) || skNorm.split(" ").includes(optNorm))) {
+        return true;
+      }
+      if (skNorm.length >= 3 && (optNorm.includes(` ${skNorm} `) || optNorm.startsWith(`${skNorm} `) || optNorm.endsWith(` ${skNorm}`))) {
+        return true;
+      }
       // "Apache Spark / PySpark" ↔ "Apache Spark"; "Amazon S3" ↔ "S3"
-      const parts = optCore.split(/\s*\/\s*|\s*,\s*/).map((p) => p.trim()).filter(Boolean);
-      if (parts.some((p) => p === skLow || skLow.includes(p) || p.includes(skLow))) return true;
+      const parts = optCore.split(/\s*\/\s*|\s*,\s*/).map((p) => normSkill(p)).filter(Boolean);
+      if (parts.some((p) => p === skNorm || (p.length >= 3 && skNorm === p))) return true;
     }
-    // Soft fallback: option keyword appears in experience bullets (S3, Redshift, Athena, dbt).
+    if (strictTokensOnly) return false;
+    // Soft fallback: option keyword as a WHOLE WORD in experience bullets (S3, Redshift, Athena).
+    // Never substring-match ("engine" must not hit "engineer").
+    const STOP =
+      /^(and|the|for|with|aws|amazon|apache|google|microsoft|engine|engineer|software|senior|junior|remote|social|desktop|protocol|toolkit|stack|cloud|web|app|data|tool|tools|set|rdp|gke|compute|kubernetes|unreal|studio|server|system|systems|framework|language|platform)$/i;
     const keys = optCore
       .split(/[^a-z0-9+#.]+/i)
-      .map((p) => p.trim())
-      .filter((p) => p.length >= 3 && !/^(and|the|for|with|aws|amazon|apache)$/i.test(p));
-    if (keys.length && keys.every((k) => skillCtx.blob.includes(k.toLowerCase()))) return true;
-    if (keys.some((k) => k.length >= 4 && skillCtx.blob.includes(k.toLowerCase()))) {
+      .map((p) => p.trim().toLowerCase())
+      .filter((p) => p.length >= 3 && !STOP.test(p));
+    const wordInBlob = (k) => {
+      try {
+        return new RegExp(`(?:^|[^a-z0-9+#.])${k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:[^a-z0-9+#.]|$)`, "i").test(
+          skillCtx.blob || ""
+        );
+      } catch {
+        return false;
+      }
+    };
+    if (keys.length && keys.every(wordInBlob)) return true;
+    if (keys.some((k) => k.length >= 5 && wordInBlob(k))) {
       return keys.some(
         (k) =>
-          skillCtx.tokens.some((sk) => sk.toLowerCase().includes(k)) ||
-          (k.length >= 5 && skillCtx.blob.includes(k))
+          k.length >= 5 &&
+          wordInBlob(k) &&
+          skillCtx.tokens.some((sk) => {
+            const skNorm = normSkill(sk);
+            return skNorm === k || skNorm.split(" ").includes(k);
+          })
       );
     }
     return false;
   }
 
-  function pickCheckboxOptionsFromProfile(optionLabels) {
+  function pickCheckboxOptionsFromProfile(optionLabels, { strictTokensOnly = false } = {}) {
     const skillCtx = profileSkillTokens();
     if (!skillCtx.tokens.length && !skillCtx.blob) return [];
-    return (optionLabels || []).filter((lab) => optionMatchesProfileSkill(lab, skillCtx));
+    return (optionLabels || []).filter((lab) => optionMatchesProfileSkill(lab, skillCtx, { strictTokensOnly }));
   }
 
   // "Do you currently reside in Germany?" / "Are you currently based in Poland?"
@@ -14078,7 +14192,10 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         continue;
       }
       if (element.multiple && optionLabels.length > 1 && isMultiSelectManyField(label)) {
-        let picks = pickCheckboxOptionsFromProfile(optionLabels);
+        // Tech stack / skills: match profile.skills tokens only — soft experience-blob matching
+        // falsely selected "Unreal Engine" / "Social Engineer Toolkit" from job title "Engineer"
+        // (www-careers-page-com-20261210T195503Z).
+        let picks = pickCheckboxOptionsFromProfile(optionLabels, { strictTokensOnly: true });
         // Huge lists (1000+ tech options): keep exact/token hits so we don't select hundreds.
         if (picks.length > 40) {
           const skillCtx = profileSkillTokens();
@@ -14089,6 +14206,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
           else picks = picks.slice(0, 40);
         }
         if (picks.length && setSelectValue(element, picks)) {
+          await sleep(80); // MAIN select2 bridge via postMessage
           console.info(
             `[Auto Fill][multi-select] "${label}" -> ${picks.length} option(s): ${picks.slice(0, 12).join(", ")}${
               picks.length > 12 ? "…" : ""
@@ -14836,6 +14954,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
   return { filled, unmatched };
 }
 async function fillGeneratedAnswersInPage(answers) {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   function nativeSet(element, value) {
     // Shared detector commit so GPT answers use the same React-safe write as profile fill.
     if (typeof commitControlValue === "function" && typeof classifyControlType === "function") {
@@ -15065,24 +15184,63 @@ async function fillGeneratedAnswersInPage(answers) {
 
   function syncNativeSelectUi(select) {
     if (!select) return;
+    const vals = [...select.options].filter((o) => o.selected).map((o) => o.value);
     try {
       const $ = window.jQuery || window.$;
       if ($ && $.fn && $(select).length) {
-        const vals = [...select.options].filter((o) => o.selected).map((o) => o.value);
         if (select.multiple) $(select).val(vals).trigger("change");
         else $(select).val(vals[0] != null ? vals[0] : null).trigger("change");
         return;
       }
     } catch {
-      /* fall through */
+      /* fall through to MAIN bridge */
+    }
+    try {
+      const token = `__af_s2_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const selectId = select.id || "";
+      const selector = selectId ? "" : select.name ? `select[name="${CSS.escape(select.name)}"]` : "";
+      window.postMessage(
+        { source: "__af_select2", token, selectId, selector, values: vals, multiple: Boolean(select.multiple) },
+        "*"
+      );
+    } catch {
+      /* ignore */
     }
     select.dispatchEvent(new Event("input", { bubbles: true }));
     select.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   function setSelectValue(select, value) {
+    const optText = (o) =>
+      typeof cleanedText === "function"
+        ? cleanedText(o)
+        : String((o && o.textContent) || "")
+            .replace(/\s+/g, " ")
+            .trim();
     const options = [...select.options];
-    const optionTexts = options.map((o) => (o.textContent || "").trim()).filter((t) => t && !/please select/i.test(t));
+    const optionTexts = options.map(optText).filter((t) => t && !/please select/i.test(t));
+    const remapCefrIfNeeded = (desired) => {
+      const raw = String(desired || "").trim();
+      if (!raw) return raw;
+      if (optionTexts.some((t) => t.toLowerCase() === raw.toLowerCase())) return raw;
+      if (
+        !(
+          optionTexts.some((t) => /\bA1\b/i.test(t) || /\bC1\b/i.test(t)) &&
+          /fluent|native|proficient|advanced|c1|c2|mastery/i.test(raw.toLowerCase())
+        )
+      ) {
+        return raw;
+      }
+      if (/\bC1\b/i.test(raw)) return optionTexts.find((t) => /\bC1\b/i.test(t)) || raw;
+      if (/\bC2\b/i.test(raw)) return optionTexts.find((t) => /\bC2\b/i.test(t)) || raw;
+      return (
+        optionTexts.find((t) => /\bC2\b/i.test(t) && /mastery|proficient/i.test(t)) ||
+        optionTexts.find((t) => /\bC1\b/i.test(t)) ||
+        optionTexts.find((t) => /advanced/i.test(t)) ||
+        optionTexts.find((t) => /upper intermediate/i.test(t)) ||
+        raw
+      );
+    };
     const desiredParts = Array.isArray(value)
       ? value.map((v) => String(v || "").trim()).filter(Boolean)
       : select.multiple && /[,;|]/.test(String(value || ""))
@@ -15094,22 +15252,12 @@ async function fillGeneratedAnswersInPage(answers) {
     if (select.multiple && desiredParts.length) {
       const matched = new Set();
       for (let desired of desiredParts) {
-        if (
-          optionTexts.some((t) => /\bA1\b/i.test(t) || /\bC1\b/i.test(t)) &&
-          /fluent|native|proficient|advanced|c1|c2|mastery/i.test(desired.toLowerCase())
-        ) {
-          const cefr =
-            optionTexts.find((t) => /\bC2\b/i.test(t) && /mastery|proficient/i.test(t)) ||
-            optionTexts.find((t) => /\bC1\b/i.test(t)) ||
-            optionTexts.find((t) => /advanced/i.test(t)) ||
-            optionTexts.find((t) => /upper intermediate/i.test(t));
-          if (cefr) desired = cefr;
-        }
+        desired = remapCefrIfNeeded(desired);
         const target = desired.toLowerCase();
-        let hits = options.filter((o) => (o.textContent || "").trim().toLowerCase() === target);
+        let hits = options.filter((o) => optText(o).toLowerCase() === target);
         if (!hits.length) {
           hits = options.filter((o) => {
-            const t = (o.textContent || "").trim().toLowerCase();
+            const t = optText(o).toLowerCase();
             if (t === target) return true;
             if (target.length <= 2) return false;
             return t.startsWith(target + " ") || t.includes(target);
@@ -15124,17 +15272,9 @@ async function fillGeneratedAnswersInPage(answers) {
       syncNativeSelectUi(select);
       return true;
     }
-    let desired = String(value || "").trim();
-    if (
-      optionTexts.some((t) => /\bA1\b/i.test(t) || /\bC1\b/i.test(t)) &&
-      /fluent|native|proficient|advanced|c1|c2|mastery/i.test(desired.toLowerCase())
-    ) {
-      const cefr =
-        optionTexts.find((t) => /\bC2\b/i.test(t) && /mastery|proficient/i.test(t)) ||
-        optionTexts.find((t) => /\bC1\b/i.test(t)) ||
-        optionTexts.find((t) => /advanced/i.test(t)) ||
-        optionTexts.find((t) => /upper intermediate/i.test(t));
-      if (cefr) desired = cefr;
+    let desired = remapCefrIfNeeded(String(value || "").trim());
+    if (optionTexts.some((t) => t.toLowerCase() === desired.toLowerCase())) {
+      /* exact */
     } else if (
       optionTexts.some((t) => /\bB1\b/i.test(t)) &&
       /\bintermediate\b/i.test(desired.toLowerCase()) &&
@@ -15150,12 +15290,10 @@ async function fillGeneratedAnswersInPage(answers) {
       if (a) desired = a;
     }
     const target = desired.toLowerCase();
-    let matches = options.filter((o) => (o.textContent || "").trim().toLowerCase() === target);
+    let matches = options.filter((o) => optText(o).toLowerCase() === target);
     if (!matches.length) {
       matches = options.filter(
-        (o) =>
-          (o.textContent || "").trim().toLowerCase().includes(target) ||
-          target.includes((o.textContent || "").trim().toLowerCase())
+        (o) => optText(o).toLowerCase().includes(target) || target.includes(optText(o).toLowerCase())
       );
     }
     if (!matches.length) return false;
@@ -18439,6 +18577,9 @@ async function fillGeneratedAnswersInPage(answers) {
     let ok = true;
     if (tag === "select") {
       ok = setSelectValue(el, value);
+      // MAIN-world select2 bridge applies via postMessage — give it a tick
+      // (www-careers-page-com-20261210T195503Z GPT answers looked filled then cleared).
+      if (ok) await sleep(80);
     } else if (
       el.tagName === "SPL-RADIO" ||
       el.type === "radio" ||
