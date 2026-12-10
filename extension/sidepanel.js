@@ -5416,6 +5416,23 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       t
     );
   }
+  // Privacy/terms/GDPR acknowledgements that should be ticked even when the control lacks a
+  // native `required` flag (Manatal careers-page.com: "GDPR Consent: *" + terms/privacy
+  // checkboxes stayed blank with "This field is required." — 20261210 screenshot).
+  function isRequiredConsentAcknowledgement(label) {
+    const t = String(label || "");
+    if (
+      /\bprivacy (notice|policy|statement)\b|\bterms (and conditions|of (use|service))\b|\bdata (will be|is|are) process/i.test(
+        t
+      )
+    ) {
+      return true;
+    }
+    if (/\bgdpr\b/i.test(t)) return true;
+    if (/\b(i|you) agree\b/i.test(t) && /\b(terms|privacy|policy|consent)\b/i.test(t)) return true;
+    return false;
+  }
+
   function shouldAutoCheckLoneCheckbox(element, label) {
     // Optional retention/marketing opt-ins: leave blank even when the label says "I agree".
     if (isOptionalOptInConsent(label)) return false;
@@ -5454,11 +5471,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       if (typeof isRequiredField === "function" && isRequiredField(element, element)) return true;
       // Some forms never mark the privacy acknowledgement required and instead keep Submit
       // disabled until it is ticked (Playrix), so requiring a marker leaves an unsubmittable
-      // form. Ticking a plain privacy/terms acknowledgement is safe here; optional retention
-      // and marketing opt-ins already returned false at the top of this function.
-      return /\bprivacy (notice|policy|statement)\b|\bterms (and conditions|of (use|service))\b|\bdata (will be|is|are) process/i.test(
-        String(label || "")
-      );
+      // form. Ticking a plain privacy/terms/GDPR acknowledgement is safe here; optional
+      // retention and marketing opt-ins already returned false at the top of this function.
+      return isRequiredConsentAcknowledgement(label);
     }
     if (isRadio) return false;
     // Required lone boxes (Phenom marketing * + privacy + certify) — same Workday-style
@@ -6559,8 +6574,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       return;
     }
     // Phenom Career Connect: wrapping <label> click is what flips `ischecked`.
+    // Skip labels that contain <a href> — Manatal "terms and conditions & privacy policy"
+    // navigates instead of toggling (careers-page.com GDPR/terms).
     const wrap = element.closest && element.closest("label");
-    if (wrap && want) {
+    const wrapHasLinks = Boolean(wrap && wrap.querySelector && wrap.querySelector("a[href]"));
+    if (wrap && want && !wrapHasLinks) {
       wrap.click();
       if (element.getAttribute("ischecked") != null) element.setAttribute("ischecked", "true");
       if (element.checked || element.getAttribute("ischecked") === "true") return;
@@ -6573,7 +6591,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       } catch {
         forLab = null;
       }
-      if (forLab) {
+      if (forLab && !(forLab.querySelector && forLab.querySelector("a[href]"))) {
         forLab.click();
         if (element.checked || element.getAttribute("aria-checked") === "true") return;
       }
@@ -6595,12 +6613,18 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     else element.checked = want;
     element.dispatchEvent(new Event("input", { bubbles: true }));
     element.dispatchEvent(new Event("change", { bubbles: true }));
-    // Some widgets listen for a real click specifically, not input/change (the same category
-    // of gap nativeSet's own trailing keyup covers for text fields) - a full mousedown/mouseup/
-    // click sequence is the closest synthetic equivalent to a real user click, cheap insurance
-    // even where it isn't strictly needed.
-    for (const type of ["mousedown", "mouseup", "click"]) {
-      element.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+    // Click only if still wrong — a click AFTER a successful setter TOGGLES the box back off
+    // (Manatal GDPR/terms on careers-page.com stayed unchecked with red "required").
+    if (Boolean(element.checked) !== want) {
+      for (const type of ["mousedown", "mouseup", "click"]) {
+        element.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+      }
+      if (Boolean(element.checked) !== want) {
+        if (setter) setter.call(element, want);
+        else element.checked = want;
+        element.dispatchEvent(new Event("input", { bubbles: true }));
+        element.dispatchEvent(new Event("change", { bubbles: true }));
+      }
     }
     if (element.getAttribute("ischecked") != null) {
       element.setAttribute("ischecked", want ? "true" : "false");
@@ -12637,10 +12661,14 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     }
     // Optional talent-pool / "keep data for 2 years" opt-ins — leave blank.
     if (isOptionalOptInConsent(group.label)) continue;
-    // Privacy/terms consent: auto-agree only when the group is actually required.
+    // Privacy/terms/GDPR consent: auto-agree when required OR when the label is a clear
+    // acknowledgement (Manatal GDPR Consent / terms+privacy stayed unchecked).
     if (isConsentField(group.label)) {
       const groupEl = group.options[0] && group.options[0].element;
-      if (groupEl && typeof isRequiredField === "function" && !isRequiredField(groupEl, groupEl)) {
+      const groupRequired =
+        (groupEl && typeof isRequiredField === "function" && isRequiredField(groupEl, groupEl)) ||
+        isRequiredConsentAcknowledgement(group.label);
+      if (!groupRequired) {
         continue;
       }
       const consentPick =
@@ -14522,9 +14550,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       isConsentField(label) &&
       typeof isRequiredField === "function" &&
       !isRequiredField(element, element) &&
-      !/\bprivacy (notice|policy|statement)\b|\bterms (and conditions|of (use|service))\b|\bdata (will be|is|are) process/i.test(
-        String(label || "")
-      )
+      !isRequiredConsentAcknowledgement(label)
     ) {
       continue;
     }
@@ -14565,12 +14591,15 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         if (ukgSel) {
           await fillSingle(element, true);
         } else {
+          // Labels that wrap "terms and conditions" / "privacy policy" <a href> links —
+          // clicking the label navigates instead of toggling (Manatal careers-page.com).
           const wrap = element.closest && element.closest("label");
-          if (wrap) wrap.click();
-          else if (element.id) {
+          const labelHasLinks = Boolean(wrap && wrap.querySelector && wrap.querySelector("a[href]"));
+          if (wrap && !labelHasLinks) wrap.click();
+          else if (!labelHasLinks && element.id) {
             try {
               const forLab = document.querySelector(`label[for="${CSS.escape(element.id)}"]`);
-              if (forLab) forLab.click();
+              if (forLab && !(forLab.querySelector && forLab.querySelector("a[href]"))) forLab.click();
             } catch {
               /* ignore */
             }
@@ -14887,7 +14916,8 @@ async function fillGeneratedAnswersInPage(answers) {
       return;
     }
     const wrap = element.closest && element.closest("label");
-    if (wrap && want) {
+    const wrapHasLinks = Boolean(wrap && wrap.querySelector && wrap.querySelector("a[href]"));
+    if (wrap && want && !wrapHasLinks) {
       wrap.click();
       if (element.getAttribute("ischecked") != null) element.setAttribute("ischecked", "true");
       if (element.checked || element.getAttribute("ischecked") === "true") return;
@@ -14900,7 +14930,7 @@ async function fillGeneratedAnswersInPage(answers) {
       } catch {
         forLab = null;
       }
-      if (forLab) {
+      if (forLab && !(forLab.querySelector && forLab.querySelector("a[href]"))) {
         forLab.click();
         if (element.checked || element.getAttribute("aria-checked") === "true") return;
       }
@@ -14920,8 +14950,17 @@ async function fillGeneratedAnswersInPage(answers) {
     else element.checked = want;
     element.dispatchEvent(new Event("input", { bubbles: true }));
     element.dispatchEvent(new Event("change", { bubbles: true }));
-    for (const type of ["mousedown", "mouseup", "click"]) {
-      element.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+    // Click only if still wrong — click after a successful setter toggles the box off.
+    if (Boolean(element.checked) !== want) {
+      for (const type of ["mousedown", "mouseup", "click"]) {
+        element.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+      }
+      if (Boolean(element.checked) !== want) {
+        if (setter) setter.call(element, want);
+        else element.checked = want;
+        element.dispatchEvent(new Event("input", { bubbles: true }));
+        element.dispatchEvent(new Event("change", { bubbles: true }));
+      }
     }
     if (element.getAttribute("ischecked") != null) {
       element.setAttribute("ischecked", want ? "true" : "false");
