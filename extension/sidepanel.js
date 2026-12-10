@@ -8524,10 +8524,23 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     };
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const ashbyLoc = typeof isAshbyLocationField === "function" && isAshbyLocationField(element);
-    // Ashby Places: city first, then full "City, Country". NEVER bare country alone —
-    // "Poland" matches country rows / Kiribati and leaves the menu open (20261210T070443Z).
+    const ashbyCountry =
+      typeof isAshbyCountryLocationField === "function" && isAshbyCountryLocationField(element);
+    // Country-worded `_systemfield_location` ("What country will you be working from?") needs
+    // bare country — city Places terms find nothing / refuse "Poland" (20261210T072207Z).
+    if (ashbyCountry) {
+      const parts = desiredRaw.split(",").map((s) => s.trim()).filter(Boolean);
+      const countryTok = parts.length > 1 ? parts[parts.length - 1] : desiredRaw;
+      if (countryTok) query = countryTok;
+    }
+    // Ashby city Places: city first, then full "City, Country". NEVER bare country alone for
+    // city fields — "Poland" matches country rows / Kiribati (20261210T070443Z).
     const locationSearchTerms = (() => {
       if (!ashbyLoc) return [query];
+      if (ashbyCountry) {
+        const t = String(query || desiredRaw || "").trim();
+        return t ? [t] : [];
+      }
       const seen = new Set();
       const out = [];
       const add = (term) => {
@@ -8541,7 +8554,6 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       const city = (query || desiredRaw.split(",")[0] || "").trim();
       add(city);
       if (desiredRaw && desiredRaw.toLowerCase() !== city.toLowerCase()) add(desiredRaw);
-      // Optional second city-shaped token only (e.g. district) — skip country-only tokens.
       const country = (desiredRaw.split(",")[1] || "").trim();
       for (const part of desiredRaw.split(/[\s,/|_]+/)) {
         const p = part.trim();
@@ -8589,12 +8601,18 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         .trim();
     // Real Places commit looks like "Warsaw, Masovian…" — bare typed "Warsaw" is NOT a commit
     // (20261210T064132Z false SUCCESS with inputValue=Warsaw while menu still open).
-    const looksLikePlacePick = (text, term, pickText) => {
+    const looksLikePlacePick = (text, term, pickText, menuOpen = false) => {
       const t = String(text || "").trim();
       if (!t) return false;
       const low = t.toLowerCase();
       const termLow = String(term || "").toLowerCase();
       const cityOnly = termLow.split(",")[0].trim();
+      if (ashbyCountry) {
+        if (pickText && low === String(pickText).trim().toLowerCase() && !menuOpen) return true;
+        if (pickText && locationPlacesDisplayMatches(t, pickText) && !menuOpen) return true;
+        if (!menuOpen && (low === termLow || low === cityOnly)) return true;
+        return false;
+      }
       if (low === termLow || low === cityOnly) return false;
       if (pickText && locationPlacesDisplayMatches(t, pickText)) return true;
       if (cityOnly && low.includes(cityOnly) && /,/.test(t) && t.length > cityOnly.length + 2) {
@@ -8607,7 +8625,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         // If a place is already committed, do not focus/ArrowDown/Escape — Escape clears
         // Ashby's committed place (20261210T070807Z).
         const liveNow = String(element.value || reactSelectDisplayValue(element) || "").trim();
-        if (ashbyLoc && /,/.test(liveNow) && liveNow.length > 5) {
+        if (
+          ashbyLoc &&
+          ((/,/.test(liveNow) && liveNow.length > 5) ||
+            (ashbyCountry && liveNow && element.getAttribute("aria-expanded") !== "true"))
+        ) {
           try {
             element.blur();
           } catch {
@@ -8676,7 +8698,7 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       // through to bare "Poland". Wait several seconds before giving up on a city term.
       const pollLimit = ashbyLoc ? 40 : 50;
       const pollMs = ashbyLoc ? 200 : 200;
-      const emptyAbort = ashbyLoc ? 20 : 6; // ashby: ~4s of empty polls
+      const emptyAbort = ashbyCountry ? 10 : ashbyLoc ? 20 : 6; // country list is fast; city Places ~4s
       for (let poll = 0; poll < pollLimit; poll++) {
         await sleep(pollMs);
         const found = readOptions();
@@ -8741,36 +8763,49 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
         .toLowerCase();
       const optionText = (o) => (o.textContent || "").replace(/\s+/g, " ").trim();
       const isPlaceShaped = (t) => /,/.test(t) && t.length > cityOnly.length + 2;
-      // Prefer a city place row ("Warsaw, Masovian…") over bare country ("Poland").
-      const match =
-        options.find((o) => {
-          const t = optionText(o);
-          const low = t.toLowerCase();
-          return isPlaceShaped(t) && (low.startsWith(cityOnly + ",") || low.startsWith(cityOnly + " "));
-        }) ||
-        options.find((o) => {
-          const t = optionText(o);
-          const low = t.toLowerCase();
-          return (
-            isPlaceShaped(t) &&
-            profileCity &&
-            (low.startsWith(profileCity + ",") || low.includes(profileCity))
-          );
-        }) ||
-        options.find((o) => {
-          const t = optionText(o).toLowerCase();
-          return t.startsWith(cityOnly + ",") || t.startsWith(cityOnly + " ");
-        }) ||
-        options.find((o) => optionText(o).toLowerCase() === q && isPlaceShaped(optionText(o))) ||
-        options.find((o) => optionText(o).toLowerCase().includes(cityOnly) && isPlaceShaped(optionText(o))) ||
-        (ashbyLoc
-          ? null
-          : options.find((o) => optionText(o).toLowerCase() === q) ||
-            options.find((o) => optionText(o).toLowerCase().includes(cityOnly)) ||
-            options[0]);
+      let match = null;
+      if (ashbyCountry) {
+        // Country list: click exact "Poland" (20261210T072207Z showed it but city-mode skipped).
+        match =
+          options.find((o) => optionText(o).toLowerCase() === q) ||
+          options.find((o) => optionText(o).toLowerCase() === cityOnly) ||
+          options.find((o) => {
+            const low = optionText(o).toLowerCase();
+            return low === q || (!/,/.test(low) && (low.includes(q) || q.includes(low)));
+          }) ||
+          options[0];
+      } else {
+        match =
+          options.find((o) => {
+            const t = optionText(o);
+            const low = t.toLowerCase();
+            return isPlaceShaped(t) && (low.startsWith(cityOnly + ",") || low.startsWith(cityOnly + " "));
+          }) ||
+          options.find((o) => {
+            const t = optionText(o);
+            const low = t.toLowerCase();
+            return (
+              isPlaceShaped(t) &&
+              profileCity &&
+              (low.startsWith(profileCity + ",") || low.includes(profileCity))
+            );
+          }) ||
+          options.find((o) => {
+            const t = optionText(o).toLowerCase();
+            return t.startsWith(cityOnly + ",") || t.startsWith(cityOnly + " ");
+          }) ||
+          options.find((o) => optionText(o).toLowerCase() === q && isPlaceShaped(optionText(o))) ||
+          options.find((o) => optionText(o).toLowerCase().includes(cityOnly) && isPlaceShaped(optionText(o))) ||
+          (ashbyLoc
+            ? null
+            : options.find((o) => optionText(o).toLowerCase() === q) ||
+              options.find((o) => optionText(o).toLowerCase().includes(cityOnly)) ||
+              options[0]);
+      }
       if (!match) {
-        log(`4 no place-shaped option for term "${term}" — trying next`, {
+        log(`4 no usable option for term "${term}" — trying next`, {
           sample: options.slice(0, 5).map((o) => optionText(o)),
+          ashbyCountry,
         });
         continue;
       }
@@ -8780,24 +8815,25 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       await commitComboboxOption(match, controlEl || element);
       await sleep(200);
       let afterPick = readDisp();
+      const menuIsOpen = () => element.getAttribute("aria-expanded") === "true";
       // Ashby: option row is often only highlighted — ArrowDown+Enter on the input commits it.
-      if (!looksLikePlacePick(afterPick, term, pickText) && element.getAttribute("aria-expanded") === "true") {
+      if (!looksLikePlacePick(afterPick, term, pickText, menuIsOpen()) && menuIsOpen()) {
         log("4b ArrowDown+Enter to commit highlighted option");
         await pressEnterOnInput();
         afterPick = readDisp();
       }
-      if (!looksLikePlacePick(afterPick, term, pickText) && element.getAttribute("aria-expanded") === "true") {
+      if (!looksLikePlacePick(afterPick, term, pickText, menuIsOpen()) && menuIsOpen()) {
         if (optionRef.isConnected) simulateClick(optionRef);
         await sleep(100);
         await pressEnterOnInput();
         afterPick = readDisp();
       }
       // Option unmounted after a real Ashby Places pick even if display lags briefly.
-      if (!looksLikePlacePick(afterPick, term, pickText) && !optionRef.isConnected) {
+      if (!looksLikePlacePick(afterPick, term, pickText, menuIsOpen()) && !optionRef.isConnected) {
         await sleep(250);
         afterPick = readDisp();
       }
-      if (looksLikePlacePick(afterPick, term, pickText)) {
+      if (looksLikePlacePick(afterPick, term, pickText, menuIsOpen())) {
         try {
           element.blur();
         } catch {
@@ -8810,10 +8846,11 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       lastDisplay = reactSelectDisplayValue(element);
       lastInputVal = String(element.value || "").trim();
       ok =
-        looksLikePlacePick(lastDisplay, term, pickText) ||
-        looksLikePlacePick(lastInputVal, term, pickText) ||
+        looksLikePlacePick(lastDisplay, term, pickText, lastStillOpen) ||
+        looksLikePlacePick(lastInputVal, term, pickText, lastStillOpen) ||
         (!lastStillOpen &&
           (comboboxValueCommitted(element, pickText) ||
+            (ashbyCountry && Boolean(lastInputVal) && lastInputVal.toLowerCase() === cityOnly) ||
             (Boolean(lastInputVal) && /,/.test(lastInputVal) && lastInputVal.toLowerCase().includes(cityOnly))));
       log(
         ok
@@ -10624,19 +10661,27 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     )
       .replace(/\s+/g, " ")
       .trim();
-    const candidate = /,/.test(live) && live.length >= 5 ? live : hiddenLive;
+    const ashbyCountryFilled =
+      typeof isAshbyCountryLocationField === "function" && isAshbyCountryLocationField(element);
+    const candidate =
+      ashbyCountryFilled && live && !isGenericSelectPlaceholder(live)
+        ? live
+        : /,/.test(live) && live.length >= 5
+          ? live
+          : hiddenLive;
     if (!candidate || isGenericSelectPlaceholder(candidate)) return false;
     // Menu still open + bare city filter is NOT filled (20261210T064132Z).
     if (
       element.getAttribute &&
       element.getAttribute("aria-expanded") === "true" &&
       !/,/.test(live) &&
-      !/,/.test(hiddenLive)
+      !/,/.test(hiddenLive) &&
+      !ashbyCountryFilled
     ) {
       return false;
     }
-    // Require a place-shaped value (comma) — bare "Warsaw" is typed filter, not a commit.
-    if (!/,/.test(candidate) || candidate.length < 5) {
+    // City Places need a comma place string; country autocomplete commits bare "Poland".
+    if (!ashbyCountryFilled && (!/,/.test(candidate) || candidate.length < 5)) {
       if (element.getAttribute && element.getAttribute("data-af-places-committed") === "1") {
         try {
           element.removeAttribute("data-af-places-committed");
@@ -12969,7 +13014,9 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       looksLikeComboboxPick(element) &&
       isLocationAutocompleteField &&
       !/^country\b/i.test(ownLabel) &&
-      !/\bnationality\b/i.test(ownLabel)
+      !/\bnationality\b/i.test(ownLabel) &&
+      !(typeof isAshbyCountryLocationField === "function" && isAshbyCountryLocationField(element)) &&
+      !/what country|country will you|working from/i.test(`${ownLabel} ${label}`)
     ) {
       const city = (profile.contact && profile.contact.city) || "";
       const full = profileLocationQuery();
@@ -12979,6 +13026,16 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
       } else if (full) {
         structuredValue = full;
       }
+    }
+    // Ashby country-worded location autocomplete must stay on profile country (072207Z).
+    if (
+      typeof isAshbyCountryLocationField === "function" &&
+      isAshbyCountryLocationField(element) &&
+      profile &&
+      profile.contact &&
+      profile.contact.country
+    ) {
+      structuredValue = String(profile.contact.country).trim();
     }
     // RecruitCRM apply: "Location" is a searchable country list (cmdk), not a city — confirmed
     // live: typing "Warsaw" matches nothing; Poland is the real option.
@@ -16055,10 +16112,23 @@ async function fillGeneratedAnswersInPage(answers) {
     };
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const ashbyLoc = typeof isAshbyLocationField === "function" && isAshbyLocationField(element);
-    // Ashby Places: city first, then full "City, Country". NEVER bare country alone —
-    // "Poland" matches country rows / Kiribati and leaves the menu open (20261210T070443Z).
+    const ashbyCountry =
+      typeof isAshbyCountryLocationField === "function" && isAshbyCountryLocationField(element);
+    // Country-worded `_systemfield_location` ("What country will you be working from?") needs
+    // bare country — city Places terms find nothing / refuse "Poland" (20261210T072207Z).
+    if (ashbyCountry) {
+      const parts = desiredRaw.split(",").map((s) => s.trim()).filter(Boolean);
+      const countryTok = parts.length > 1 ? parts[parts.length - 1] : desiredRaw;
+      if (countryTok) query = countryTok;
+    }
+    // Ashby city Places: city first, then full "City, Country". NEVER bare country alone for
+    // city fields — "Poland" matches country rows / Kiribati (20261210T070443Z).
     const locationSearchTerms = (() => {
       if (!ashbyLoc) return [query];
+      if (ashbyCountry) {
+        const t = String(query || desiredRaw || "").trim();
+        return t ? [t] : [];
+      }
       const seen = new Set();
       const out = [];
       const add = (term) => {
@@ -16072,7 +16142,6 @@ async function fillGeneratedAnswersInPage(answers) {
       const city = (query || desiredRaw.split(",")[0] || "").trim();
       add(city);
       if (desiredRaw && desiredRaw.toLowerCase() !== city.toLowerCase()) add(desiredRaw);
-      // Optional second city-shaped token only (e.g. district) — skip country-only tokens.
       const country = (desiredRaw.split(",")[1] || "").trim();
       for (const part of desiredRaw.split(/[\s,/|_]+/)) {
         const p = part.trim();
@@ -16120,12 +16189,18 @@ async function fillGeneratedAnswersInPage(answers) {
         .trim();
     // Real Places commit looks like "Warsaw, Masovian…" — bare typed "Warsaw" is NOT a commit
     // (20261210T064132Z false SUCCESS with inputValue=Warsaw while menu still open).
-    const looksLikePlacePick = (text, term, pickText) => {
+    const looksLikePlacePick = (text, term, pickText, menuOpen = false) => {
       const t = String(text || "").trim();
       if (!t) return false;
       const low = t.toLowerCase();
       const termLow = String(term || "").toLowerCase();
       const cityOnly = termLow.split(",")[0].trim();
+      if (ashbyCountry) {
+        if (pickText && low === String(pickText).trim().toLowerCase() && !menuOpen) return true;
+        if (pickText && locationPlacesDisplayMatches(t, pickText) && !menuOpen) return true;
+        if (!menuOpen && (low === termLow || low === cityOnly)) return true;
+        return false;
+      }
       if (low === termLow || low === cityOnly) return false;
       if (pickText && locationPlacesDisplayMatches(t, pickText)) return true;
       if (cityOnly && low.includes(cityOnly) && /,/.test(t) && t.length > cityOnly.length + 2) {
@@ -16138,7 +16213,11 @@ async function fillGeneratedAnswersInPage(answers) {
         // If a place is already committed, do not focus/ArrowDown/Escape — Escape clears
         // Ashby's committed place (20261210T070807Z).
         const liveNow = String(element.value || reactSelectDisplayValue(element) || "").trim();
-        if (ashbyLoc && /,/.test(liveNow) && liveNow.length > 5) {
+        if (
+          ashbyLoc &&
+          ((/,/.test(liveNow) && liveNow.length > 5) ||
+            (ashbyCountry && liveNow && element.getAttribute("aria-expanded") !== "true"))
+        ) {
           try {
             element.blur();
           } catch {
@@ -16207,7 +16286,7 @@ async function fillGeneratedAnswersInPage(answers) {
       // through to bare "Poland". Wait several seconds before giving up on a city term.
       const pollLimit = ashbyLoc ? 40 : 50;
       const pollMs = ashbyLoc ? 200 : 200;
-      const emptyAbort = ashbyLoc ? 20 : 6; // ashby: ~4s of empty polls
+      const emptyAbort = ashbyCountry ? 10 : ashbyLoc ? 20 : 6; // country list is fast; city Places ~4s
       for (let poll = 0; poll < pollLimit; poll++) {
         await sleep(pollMs);
         const found = readOptions();
@@ -16272,36 +16351,49 @@ async function fillGeneratedAnswersInPage(answers) {
         .toLowerCase();
       const optionText = (o) => (o.textContent || "").replace(/\s+/g, " ").trim();
       const isPlaceShaped = (t) => /,/.test(t) && t.length > cityOnly.length + 2;
-      // Prefer a city place row ("Warsaw, Masovian…") over bare country ("Poland").
-      const match =
-        options.find((o) => {
-          const t = optionText(o);
-          const low = t.toLowerCase();
-          return isPlaceShaped(t) && (low.startsWith(cityOnly + ",") || low.startsWith(cityOnly + " "));
-        }) ||
-        options.find((o) => {
-          const t = optionText(o);
-          const low = t.toLowerCase();
-          return (
-            isPlaceShaped(t) &&
-            profileCity &&
-            (low.startsWith(profileCity + ",") || low.includes(profileCity))
-          );
-        }) ||
-        options.find((o) => {
-          const t = optionText(o).toLowerCase();
-          return t.startsWith(cityOnly + ",") || t.startsWith(cityOnly + " ");
-        }) ||
-        options.find((o) => optionText(o).toLowerCase() === q && isPlaceShaped(optionText(o))) ||
-        options.find((o) => optionText(o).toLowerCase().includes(cityOnly) && isPlaceShaped(optionText(o))) ||
-        (ashbyLoc
-          ? null
-          : options.find((o) => optionText(o).toLowerCase() === q) ||
-            options.find((o) => optionText(o).toLowerCase().includes(cityOnly)) ||
-            options[0]);
+      let match = null;
+      if (ashbyCountry) {
+        // Country list: click exact "Poland" (20261210T072207Z showed it but city-mode skipped).
+        match =
+          options.find((o) => optionText(o).toLowerCase() === q) ||
+          options.find((o) => optionText(o).toLowerCase() === cityOnly) ||
+          options.find((o) => {
+            const low = optionText(o).toLowerCase();
+            return low === q || (!/,/.test(low) && (low.includes(q) || q.includes(low)));
+          }) ||
+          options[0];
+      } else {
+        match =
+          options.find((o) => {
+            const t = optionText(o);
+            const low = t.toLowerCase();
+            return isPlaceShaped(t) && (low.startsWith(cityOnly + ",") || low.startsWith(cityOnly + " "));
+          }) ||
+          options.find((o) => {
+            const t = optionText(o);
+            const low = t.toLowerCase();
+            return (
+              isPlaceShaped(t) &&
+              profileCity &&
+              (low.startsWith(profileCity + ",") || low.includes(profileCity))
+            );
+          }) ||
+          options.find((o) => {
+            const t = optionText(o).toLowerCase();
+            return t.startsWith(cityOnly + ",") || t.startsWith(cityOnly + " ");
+          }) ||
+          options.find((o) => optionText(o).toLowerCase() === q && isPlaceShaped(optionText(o))) ||
+          options.find((o) => optionText(o).toLowerCase().includes(cityOnly) && isPlaceShaped(optionText(o))) ||
+          (ashbyLoc
+            ? null
+            : options.find((o) => optionText(o).toLowerCase() === q) ||
+              options.find((o) => optionText(o).toLowerCase().includes(cityOnly)) ||
+              options[0]);
+      }
       if (!match) {
-        log(`4 no place-shaped option for term "${term}" — trying next`, {
+        log(`4 no usable option for term "${term}" — trying next`, {
           sample: options.slice(0, 5).map((o) => optionText(o)),
+          ashbyCountry,
         });
         continue;
       }
@@ -16311,24 +16403,25 @@ async function fillGeneratedAnswersInPage(answers) {
       await commitComboboxOption(match, controlEl || element);
       await sleep(200);
       let afterPick = readDisp();
+      const menuIsOpen = () => element.getAttribute("aria-expanded") === "true";
       // Ashby: option row is often only highlighted — ArrowDown+Enter on the input commits it.
-      if (!looksLikePlacePick(afterPick, term, pickText) && element.getAttribute("aria-expanded") === "true") {
+      if (!looksLikePlacePick(afterPick, term, pickText, menuIsOpen()) && menuIsOpen()) {
         log("4b ArrowDown+Enter to commit highlighted option");
         await pressEnterOnInput();
         afterPick = readDisp();
       }
-      if (!looksLikePlacePick(afterPick, term, pickText) && element.getAttribute("aria-expanded") === "true") {
+      if (!looksLikePlacePick(afterPick, term, pickText, menuIsOpen()) && menuIsOpen()) {
         if (optionRef.isConnected) simulateClick(optionRef);
         await sleep(100);
         await pressEnterOnInput();
         afterPick = readDisp();
       }
       // Option unmounted after a real Ashby Places pick even if display lags briefly.
-      if (!looksLikePlacePick(afterPick, term, pickText) && !optionRef.isConnected) {
+      if (!looksLikePlacePick(afterPick, term, pickText, menuIsOpen()) && !optionRef.isConnected) {
         await sleep(250);
         afterPick = readDisp();
       }
-      if (looksLikePlacePick(afterPick, term, pickText)) {
+      if (looksLikePlacePick(afterPick, term, pickText, menuIsOpen())) {
         try {
           element.blur();
         } catch {
@@ -16341,10 +16434,11 @@ async function fillGeneratedAnswersInPage(answers) {
       lastDisplay = reactSelectDisplayValue(element);
       lastInputVal = String(element.value || "").trim();
       ok =
-        looksLikePlacePick(lastDisplay, term, pickText) ||
-        looksLikePlacePick(lastInputVal, term, pickText) ||
+        looksLikePlacePick(lastDisplay, term, pickText, lastStillOpen) ||
+        looksLikePlacePick(lastInputVal, term, pickText, lastStillOpen) ||
         (!lastStillOpen &&
           (comboboxValueCommitted(element, pickText) ||
+            (ashbyCountry && Boolean(lastInputVal) && lastInputVal.toLowerCase() === cityOnly) ||
             (Boolean(lastInputVal) && /,/.test(lastInputVal) && lastInputVal.toLowerCase().includes(cityOnly))));
       log(
         ok
@@ -16690,19 +16784,27 @@ async function fillGeneratedAnswersInPage(answers) {
     )
       .replace(/\s+/g, " ")
       .trim();
-    const candidate = /,/.test(live) && live.length >= 5 ? live : hiddenLive;
+    const ashbyCountryFilled =
+      typeof isAshbyCountryLocationField === "function" && isAshbyCountryLocationField(element);
+    const candidate =
+      ashbyCountryFilled && live && !isGenericSelectPlaceholder(live)
+        ? live
+        : /,/.test(live) && live.length >= 5
+          ? live
+          : hiddenLive;
     if (!candidate || isGenericSelectPlaceholder(candidate)) return false;
     // Menu still open + bare city filter is NOT filled (20261210T064132Z).
     if (
       element.getAttribute &&
       element.getAttribute("aria-expanded") === "true" &&
       !/,/.test(live) &&
-      !/,/.test(hiddenLive)
+      !/,/.test(hiddenLive) &&
+      !ashbyCountryFilled
     ) {
       return false;
     }
-    // Require a place-shaped value (comma) — bare "Warsaw" is typed filter, not a commit.
-    if (!/,/.test(candidate) || candidate.length < 5) {
+    // City Places need a comma place string; country autocomplete commits bare "Poland".
+    if (!ashbyCountryFilled && (!/,/.test(candidate) || candidate.length < 5)) {
       if (element.getAttribute && element.getAttribute("data-af-places-committed") === "1") {
         try {
           element.removeAttribute("data-af-places-committed");

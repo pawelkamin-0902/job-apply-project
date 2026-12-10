@@ -2068,6 +2068,17 @@ function isAshbyLocationField(element) {
   return false;
 }
 
+// Ashby `_systemfield_location` with country wording is a COUNTRY autocomplete, not city Places.
+// Confirmed 20261210T072207Z: "What country will you be working from?" — typing Warsaw found
+// nothing; "Warsaw, Poland" listed bare "Poland" which city-mode wrongly refused to click.
+function isAshbyCountryLocationField(element) {
+  if (!isAshbyLocationField(element)) return false;
+  const q = `${ashbyFieldQuestionLabel(element) || ""}`;
+  return /what country|which country|country will you|working from|work from|based (in|from) which country|select (the )?country|country (are|do) you|country you(?:'re| are) (working|based)/i.test(
+    q
+  );
+}
+
 // Ashby custom-question autocomplete with a chevron toggle is a FIXED filtered list (countries,
 // Yes/No sources, …), not Google Places. Confirmed jobs-ashbyhq-com-20260921T175058Z: "Where
 // are your currently based?" matched the Places `where are you` wording, typed "Warsaw" with
