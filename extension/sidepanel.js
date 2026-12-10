@@ -8640,6 +8640,13 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     desiredText = String(desiredText || "")
       .replace(/^\d+\s+items?\s+selected,?\s*/i, "")
       .trim();
+    // Filled once = stop. Never reopen Places/Ashby location that already has a place value.
+    if (typeof locationFieldAlreadyFilled === "function" && locationFieldAlreadyFilled(element, desiredText)) {
+      comboboxTrace(element, `skip location already filled -> "${desiredText}"`, {
+        displayAtStart: reactSelectDisplayValue(element),
+      });
+      return true;
+    }
     // Diagnostic only (temporary, not a fix): the previous fix (closing this widget down after
     // its own commit) did NOT stop the phone/country picker from being changed by a LATER field's
     // own retry - meaning either (a) some GLOBAL keyboard-routing mechanism is still delivering a
@@ -10080,7 +10087,45 @@ async function runAutofillInPage(profile, qaBank, options = {}) {
     }
   }
 
+  // Filled once = done. Never reopen/clear/retry a Places/Ashby location that already
+  // shows a real place (Masovian vs profile "Warsaw, Poland" still counts as filled).
+  function locationFieldAlreadyFilled(element, desiredText) {
+    if (!element) return false;
+    if (element.getAttribute && element.getAttribute("data-af-places-committed") === "1") return true;
+    const isLoc =
+      (typeof isAshbyLocationField === "function" && isAshbyLocationField(element)) ||
+      (typeof isLocationTypeaheadInput === "function" && isLocationTypeaheadInput(element));
+    if (!isLoc) return false;
+    const live = String(
+      (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(element) : "") ||
+        element.value ||
+        ""
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!live || isGenericSelectPlaceholder(live)) return false;
+    const want = String(desiredText || "").trim();
+    const city = want.split(",")[0].trim();
+    if (want && typeof locationPlacesDisplayMatches === "function") {
+      if (locationPlacesDisplayMatches(live, want) || (city && locationPlacesDisplayMatches(live, city))) {
+        return true;
+      }
+    }
+    // Any committed place-shaped value (has a comma) — do not retry just because the
+    // profile string differs slightly from the Places label.
+    if (/,/.test(live) && live.length > 3) return true;
+    return comboboxValueCommitted(element, want) || comboboxValueCommitted(element, city);
+  }
+
   async function fillSingle(element, value) {
+    if (locationFieldAlreadyFilled(element, value)) {
+      try {
+        element.setAttribute("data-af-places-committed", "1");
+      } catch {
+        /* ignore */
+      }
+      return true;
+    }
     const tag = element.tagName.toLowerCase();
     if (onBambooHr && element.classList && element.classList.contains("fab-SelectToggle")) {
       return await fillBambooFabricSelect(element, value);
@@ -15615,11 +15660,41 @@ async function fillGeneratedAnswersInPage(answers) {
     return false;
   }
 
+  // Kept in sync with runAutofillInPage — filled Places/Ashby location must never be retried.
+  function locationFieldAlreadyFilled(element, desiredText) {
+    if (!element) return false;
+    if (element.getAttribute && element.getAttribute("data-af-places-committed") === "1") return true;
+    const isLoc =
+      (typeof isAshbyLocationField === "function" && isAshbyLocationField(element)) ||
+      (typeof isLocationTypeaheadInput === "function" && isLocationTypeaheadInput(element));
+    if (!isLoc) return false;
+    const live = String(
+      (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(element) : "") ||
+        element.value ||
+        ""
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!live || isGenericSelectPlaceholder(live)) return false;
+    const want = String(desiredText || "").trim();
+    const city = want.split(",")[0].trim();
+    if (want && typeof locationPlacesDisplayMatches === "function") {
+      if (locationPlacesDisplayMatches(live, want) || (city && locationPlacesDisplayMatches(live, city))) {
+        return true;
+      }
+    }
+    if (/,/.test(live) && live.length > 3) return true;
+    return comboboxValueCommitted(element, want) || comboboxValueCommitted(element, city);
+  }
+
   async function fillReactSelectByClick(element, desiredText) {
     // Strip Workday "1 item selected, …" chrome before dial/search.
     desiredText = String(desiredText || "")
       .replace(/^\d+\s+items?\s+selected,?\s*/i, "")
       .trim();
+    if (locationFieldAlreadyFilled(element, desiredText)) {
+      return true;
+    }
     // Diagnostic only (temporary, not a fix): the previous fix (closing this widget down after
     // its own commit) did NOT stop the phone/country picker from being changed by a LATER field's
     // own retry - meaning either (a) some GLOBAL keyboard-routing mechanism is still delivering a
@@ -16753,28 +16828,13 @@ async function fillGeneratedAnswersInPage(answers) {
       }
       value = coerced;
     }
-    // Never reopen Ashby/Places location after a good pick — GPT second pass / focus return
-    // used to clear Masovian (20261210T062547Z).
-    if (typeof isLocationTypeaheadInput === "function" && isLocationTypeaheadInput(el)) {
-      const live = String(
-        (typeof reactSelectDisplayValue === "function" ? reactSelectDisplayValue(el) : "") ||
-          el.value ||
-          ""
-      )
-        .replace(/\s+/g, " ")
-        .trim();
-      const placeOk =
-        el.getAttribute("data-af-places-committed") === "1" ||
-        (live &&
-          /,/.test(live) &&
-          (typeof locationPlacesDisplayMatches !== "function" ||
-            locationPlacesDisplayMatches(live, value) ||
-            locationPlacesDisplayMatches(live, String(value || "").split(",")[0])));
-      if (placeOk && live) {
-        console.info(`[Auto Fill][gpt-fill] skip location already set "${live}"`);
-        count++;
-        continue;
-      }
+    // Filled once = done — never reopen location on GPT second pass (20261210T062547Z).
+    if (typeof locationFieldAlreadyFilled === "function" && locationFieldAlreadyFilled(el, value)) {
+      console.info(
+        `[Auto Fill][gpt-fill] skip location already filled "${reactSelectDisplayValue(el) || el.value || ""}"`
+      );
+      count++;
+      continue;
     }
     const fieldLabel = label || (el.getAttribute && el.getAttribute("data-af-label")) || "";
     if (
