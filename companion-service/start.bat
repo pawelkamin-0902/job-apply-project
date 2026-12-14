@@ -1,9 +1,15 @@
 @echo off
+setlocal
 cd /d "%~dp0"
-if not exist "venv\Scripts\activate.bat" (
-  echo venv is missing or broken. Run setup.bat once to create it:
+
+set "VENV=%LOCALAPPDATA%\job-apply-companion-venv"
+if not exist "%VENV%\Scripts\activate.bat" (
+  echo Local venv is missing. Run setup.bat once:
   echo   .\setup.bat
+  echo.
+  echo Expected: %VENV%
   exit /b 1
 )
-call venv\Scripts\activate.bat
+
+call "%VENV%\Scripts\activate.bat"
 python run.py
