@@ -1,42 +1,25 @@
 @echo off
-setlocal
 cd /d "%~dp0"
 
-REM VMware/HGFS shared folders often block rewriting venv\Scripts\python.exe
-REM (Errno 13). Keep the venv on a real local disk instead.
-set "VENV=%LOCALAPPDATA%\job-apply-companion-venv"
-
-echo Using local venv: %VENV%
-echo.
-
-if exist "%VENV%\Scripts\python.exe" (
-  echo Removing old local venv...
-  rmdir /s /q "%VENV%" 2>nul
-)
-
-REM Also clear the broken in-repo venv if present (ignore failures — file may be locked).
 if exist "venv" (
-  echo Removing broken companion-service\venv on the share (if unlocked)...
+  echo Removing old venv...
   rmdir /s /q "venv" 2>nul
 )
 
-python -m venv "%VENV%"
+python -m venv venv
 if errorlevel 1 (
-  echo.
-  echo FAILED to create venv. Close any running companion-service / python, then retry.
-  echo If it still fails, delete: %VENV%
+  echo FAILED to create venv. Close any running companion-service or python, delete the venv folder, then retry.
   pause
   exit /b 1
 )
 
-call "%VENV%\Scripts\activate.bat"
+call venv\Scripts\activate.bat
 if errorlevel 1 (
-  echo FAILED to activate venv at %VENV%
+  echo FAILED to activate venv.
   pause
   exit /b 1
 )
 
-python -m pip install --upgrade pip
 pip install -r requirements.txt
 if errorlevel 1 (
   echo FAILED to install requirements.
